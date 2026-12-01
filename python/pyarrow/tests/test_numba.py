@@ -63,13 +63,14 @@ INDEX_TYPES = {
 }
 
 
-@pytest.mark.parametrize("container", ["array"])
+@pytest.mark.parametrize("container", ["array", "chunked"])
 @pytest.mark.parametrize("type_name", list(INDEX_TYPES))
 def test_index_forms_and_bounds(type_name, container):
     """Positive, negative and out-of-range indexes on every element kind."""
     values, expected, pa_type = INDEX_TYPES[type_name]
     array = pa.array(values, type=pa_type)
-    data = array
+    data = (array if container == "array"
+            else pa.chunked_array([array[:1], array[1:]], type=pa_type))
 
     assert [at(data, i) for i in range(3)] == expected
     assert at(data, -1) == expected[-1]
@@ -83,9 +84,11 @@ def test_index_forms_and_bounds(type_name, container):
     assert valid_at(data, -1) is (values[-1] is not None)
 
 
-@pytest.mark.parametrize("container", ["array"])
+@pytest.mark.parametrize("container", ["array", "chunked"])
 def test_non_integer_index_is_a_typing_error(container):
     array = pa.array([1, 2, 3])
+    if container == "chunked":
+        array = pa.chunked_array([array[:1], array[1:]])
 
     @nb.njit
     def frac_index(a, i):
@@ -99,6 +102,9 @@ def test_non_integer_index_is_a_typing_error(container):
 def test_is_valid_matches_pyarrow():
     array = pa.array([1, None, 3, None])
     assert valid_flags(array).tolist() == array.is_valid().to_pylist()
+
+    split = pa.chunked_array([array[:2], array[2:]])
+    assert valid_flags(split).tolist() == array.is_valid().to_pylist()
 
 
 SCALAR_TYPES = [
@@ -238,6 +244,231 @@ def test_string_view_carries_validity(pa_type):
     assert flags(view).tolist() == [p is not None for p in payloads[1:]]
 
 
+def test_chunked_array_with_one_chunk():
+    chunked = pa.chunked_array([[1, 2, 3]], type=pa.int64())
+    assert total(chunked) == 6
+
+
+@pytest.mark.parametrize("chunks", [
+    [[1, 2, 3], [4, 5], [6]],
+    [[1], [], [2, 3, 4, 5, 6]],
+], ids=["three", "with_empty"])
+def test_chunked_array_walks_every_chunk(chunks):
+    chunked = pa.chunked_array(chunks, type=pa.int64())
+    expected = [v for chunk in chunks for v in chunk]
+
+    @nb.njit
+    def read(a):
+        return [a[i] for i in range(len(a))]
+
+    assert len(chunked) == len(expected)
+    assert total(chunked) == sum(expected)
+    assert read(chunked) == expected
+
+
+def test_chunked_array_with_nulls_and_negative_index():
+    chunked = pa.chunked_array([[1, None], [None, 4]], type=pa.int64())
+
+    @nb.njit
+    def scan(a):
+        return sum_and_nulls(a), a[-1], is_valid(a, 1)
+
+    assert scan(chunked) == ((5, 2), 4, False)
+
+
+def test_chunked_string_column():
+    chunked = pa.chunked_array([["ab", "cde"], ["f", None]], type=pa.string())
+    assert sizes(chunked).tolist() == [2, 3, 1, -1]
+    assert [at(chunked, i) for i in range(4)] == [b"ab", b"cde", b"f", None]
+
+
+def test_chunk_null_pattern_does_not_recompile():
+    """One nullable flag per column, not one per chunk."""
+    @nb.njit
+    def count(a):
+        return len(a)
+
+    first = pa.chunked_array([pa.array([1], type=pa.int64()),
+                              pa.array([None], type=pa.int64())],
+                             type=pa.int64())
+    second = pa.chunked_array([pa.array([None], type=pa.int64()),
+                               pa.array([1], type=pa.int64())],
+                              type=pa.int64())
+    assert count(first) == 2
+    assert count(second) == 2
+    assert len(count.signatures) == 1
+
+
+def test_chunk_count_does_not_recompile():
+    """The chunk count is read at call time, not compiled in: the type only
+    says whether it is past the scan limit (8), so two compilations at most."""
+    @nb.njit
+    def count(a):
+        return len(a)
+
+    for n in (2, 3, 8):
+        assert count(pa.chunked_array([[1, 2]] * n)) == 2 * n
+    assert len(count.signatures) == 1
+    for n in (9, 64, 1000):
+        assert count(pa.chunked_array([[1, 2]] * n)) == 2 * n
+    assert len(count.signatures) == 2
+
+
+@nb.njit
+def _by_chunk(c):
+    total = 0
+    nulls = 0
+    for k in range(c.num_chunks):
+        chunk = c.chunk(k)
+        for i in range(len(chunk)):
+            if chunk[i] is None:
+                nulls += 1
+            else:
+                total += chunk[i]
+    return total, nulls
+
+
+_VALUES = [1, None, 3, 4, None, 6, 7, 8, 9, None, 11]
+
+
+@pytest.mark.parametrize("make", [
+    lambda v: pa.array(v),
+    lambda v: pa.chunked_array([v], type=pa.int64()),
+    lambda v: pa.chunked_array([v[:3], [], v[3:7], v[7:]], type=pa.int64()),
+    lambda v: pa.chunked_array([[x] for x in v] + [[]], type=pa.int64()),
+    lambda v: pa.table({"x": pa.chunked_array([v[:5], v[5:]],
+                                              type=pa.int64())}),
+], ids=["array", "one_chunk", "few_chunks", "many_chunks", "table"])
+def test_chunk_by_chunk_reads_every_element(make):
+    """The same loop works whatever the column is read as."""
+    assert _by_chunk(make(_VALUES)) == (
+        sum(v for v in _VALUES if v is not None), _VALUES.count(None))
+
+
+@pytest.mark.parametrize("data,n_chunks", [
+    (pa.array([1]), 1),
+    (pa.chunked_array([[1], [2, 3]]), 2),
+], ids=["array", "chunked"])
+def test_chunk_index_is_checked(data, n_chunks):
+    @nb.njit
+    def chunk_len(c, k):
+        return len(c.chunk(k))
+
+    assert chunk_len(data, -1) == len(data) - (1 if n_chunks == 2 else 0)
+    with pytest.raises(IndexError, match="out of range"):
+        chunk_len(data, n_chunks)
+
+
+@pytest.mark.parametrize("container", ["chunked_array", "table"])
+def test_many_uneven_chunks_find_every_element(container):
+    """Binary search over the chunk starts, with empty chunks at the start,
+    in the middle, in a run, and at the end."""
+    sizes = [0, 3, 1, 0, 0, 5, 2, 0, 8, 1, 0, 4, 0]
+    values = list(range(sum(sizes)))
+    values[4] = values[11] = None
+    pieces, at_ = [], 0
+    for size in sizes:
+        pieces.append(pa.array(values[at_:at_ + size], type=pa.int64()))
+        at_ += size
+    column = pa.chunked_array(pieces, type=pa.int64())
+    data = column if container == "chunked_array" else pa.table({"x": column})
+
+    assert [at(data, i) for i in range(len(values))] == values
+    assert at(data, -1) == values[-1]
+    assert valid_flags(data).tolist() == [v is not None for v in values]
+    with pytest.raises(IndexError, match="out of range"):
+        at(data, len(values))
+
+
+@pytest.mark.parametrize("empty", [
+    lambda: pa.chunked_array([], type=pa.int64()),
+    lambda: pa.table({"x": pa.chunked_array([], type=pa.int64())}),
+], ids=["chunked_array", "table"])
+def test_zero_chunk_columns_read_as_empty(empty):
+    assert sum_and_nulls(empty()) == (0, 0)
+
+
+def test_record_batch_columns_are_all_reachable():
+    batch = pa.record_batch({
+        "x": pa.array([1, None, 3]),
+        "y": pa.array([10.5, 20.5, 30.5]),
+        "z": pa.array(["a", "bb", "ccc"]),
+    })
+
+    @nb.njit
+    def sums(batch):
+        xs = 0
+        nulls = 0
+        ys = 0.0
+        zs = 0
+        x = batch.column(0)
+        y = batch.column(1)
+        z = batch.column(2)
+        for i in range(len(batch)):
+            if x[i] is None:
+                nulls += 1
+            else:
+                xs += x[i]
+            ys += y[i]
+            zs += string_len(z[i])
+        return xs, nulls, ys, zs, batch.num_columns
+
+    assert sums(batch) == (4, 1, 61.5, 6, 3)
+
+
+def test_record_batch_needs_a_literal_column():
+    batch = pa.record_batch({"x": pa.array([1, 2])})
+
+    @nb.njit
+    def nth(batch, k):
+        return batch.column(k)[0]
+
+    with pytest.raises(TypingError, match="literal index"):
+        nth(batch, 0)
+
+
+def test_record_batch_column_out_of_range():
+    batch = pa.record_batch({"x": pa.array([1, 2])})
+
+    @nb.njit
+    def second(batch):
+        return batch.column(1)[0]
+
+    with pytest.raises(TypingError, match="out of range"):
+        second(batch)
+
+
+@pytest.mark.parametrize("container", ["record_batch", "table"])
+def test_containers_need_a_column(container):
+    empty = (pa.record_batch({}) if container == "record_batch"
+             else pa.table({}))
+
+    with pytest.raises(TypingError, match="needs at least one column"):
+        total(empty)
+
+
+@pytest.mark.parametrize("chunks", [1, 2], ids=["one_chunk", "two_chunks"])
+def test_table_reads_column_zero(chunks):
+    @nb.njit
+    def column_total(a):
+        acc = 0
+        for i in range(len(a)):
+            if a[i] is not None:
+                acc += a[i]
+        return acc
+
+    if chunks == 1:
+        column = pa.chunked_array([[1, None, 3]], type=pa.int64())
+    else:
+        column = pa.chunked_array([[1], [None, 3]], type=pa.int64())
+    table = pa.table({"x": column, "y": pa.array(["a", "b", "c"])})
+
+    assert column_total(table) == 4
+
+    # the compiled signature says whether the chunks were kept or concatenated
+    assert ("PyArrowChunked" in str(column_total.signatures[0])) is (chunks > 1)
+
+
 @pytest.mark.parametrize("null_count", [0, -1], ids=["known_dense", "unknown"])
 def test_validity_bitmap_with_no_nulls(null_count):
     """A bitmap that marks nothing null must not change the values."""
@@ -337,6 +568,16 @@ def test_returning_a_borrowed_array_is_refused():
     with pytest.raises(NotImplementedError,
                        match="cannot return an Arrow array argument"):
         ident(pa.array([1, 2]))
+
+    batch = pa.record_batch({"x": pa.array([1, 2])})
+
+    @nb.njit
+    def first(b):
+        return b.column(0)
+
+    with pytest.raises(NotImplementedError,
+                       match="cannot return an Arrow array argument"):
+        first(batch)
 
 
 def test_helpers_reject_other_types():

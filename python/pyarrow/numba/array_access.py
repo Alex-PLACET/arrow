@@ -368,3 +368,25 @@ def array_len(arr):
         return arr.length
 
     return impl
+
+
+# An array is a column of one chunk, so code written chunk by chunk compiles
+# for both: a column of 0 or 1 chunks is typed as a plain array.
+@nbext.overload_attribute(PyArrowArrayType, "num_chunks")
+def array_num_chunks(arr):
+    def get(arr):
+        return 1
+
+    return get
+
+
+@nbext.overload_method(PyArrowArrayType, "chunk", inline="always")
+def array_chunk(arr, k):
+    if not isinstance(k, nbt.Integer):
+        return
+
+    def impl(arr, k):
+        _checked_index(k, 1)
+        return arr
+
+    return impl

@@ -58,9 +58,39 @@ is first seen, rather than reading the wrong buffer.
 
 Producers
 ---------
-pyarrow arrays are accepted as they are. Anything else implementing
-``__arrow_c_array__`` or ``__arrow_c_stream__`` is accepted once its class is
-registered, or per call through ``from_any()`` which needs no registration::
+pyarrow arrays are accepted as they are. A ``ChunkedArray`` keeps its chunks,
+so nothing is concatenated. ``len(c)`` and ``c[i]`` work on the whole column,
+and ``c.chunk(k)`` returns chunk *k* as a plain array::
+
+    >>> @nb.njit
+    ... def column_total(c):
+    ...     acc = 0
+    ...     for k in range(c.num_chunks):
+    ...         chunk = c.chunk(k)
+    ...         for i in range(len(chunk)):
+    ...             if chunk[i] is not None:
+    ...                 acc += chunk[i]
+    ...     return acc
+    >>> column_total(pa.chunked_array([[1, None], [3]]))
+    4
+
+A plain array has ``num_chunks == 1`` and ``chunk(0)`` is the array itself,
+so the same code takes either. A ``RecordBatch`` keeps every column:
+``batch.column(k)`` with a literal *k* returns column *k* as a regular array,
+and ``len(batch)`` is the row count::
+
+    >>> @nb.njit
+    ... def total(batch):
+    ...     col = batch.column(1)
+    ...     acc = 0
+    ...     for i in range(len(batch)):
+    ...         acc += col[i]
+    ...     return acc
+
+A ``Table`` is read as its first column, which keeps its chunks too. Anything
+else implementing ``__arrow_c_array__`` or ``__arrow_c_stream__`` is accepted
+once its class is registered, or per call through ``from_any()`` which needs
+no registration::
 
     >>> from pyarrow.numba import register_producer
     >>> register_producer(polars.Series)      # doctest: +SKIP
@@ -75,11 +105,11 @@ Limits
   exact; cast with ``pyarrow.compute.cast`` first when a double is what you
   want. ``+`` on two ``(high, low)`` pairs concatenates the tuples, it does
   not add the values.
-* Returning an array *argument* raises
+* Returning an array *argument*, or a ``RecordBatch`` column, raises
   ``NotImplementedError`` at compile time: its buffers are released when the
   call returns. Return a built array instead.
-* An array argument, and every ``StringView`` read from
-  one, borrows the caller's buffers for the duration of the
+* An array argument, and every ``StringView``, chunk or ``RecordBatch``
+  column read from one, borrows the caller's buffers for the duration of the
   call only. Keeping one past the call, in a ``numba.typed.List``, a typed
   ``Dict`` or a jitclass, leaves it pointing at released memory: a later read
   returns garbage or crashes. Keep the values themselves, or build an array.
@@ -112,6 +142,7 @@ A built array can be returned to Python once.
 
 from __future__ import annotations
 
+from . import batch, chunked  # noqa: F401  (registers their types)
 from ._capsule import array_from as from_any
 from .array import register_producer
 from .array_access import is_valid, string_len

@@ -26,6 +26,7 @@ when the call returns.
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 
 from llvmlite import ir
 from numba import extending as nbext
@@ -146,8 +147,10 @@ def _call_ll(c: PythonAPI, func: object, addr: ir.Value, dtype: pa.DataType,
     return ret
 
 
-def _safe_buffers_ll(context: BaseContext, builder: ir.IRBuilder,
-                     array: type, n_buffers: int) -> None:
+def _safe_buffers_ll(
+    context: BaseContext, builder: ir.IRBuilder, array: type, n_buffers: int,
+    copy: ir.Value | None = None,
+) -> None:
     """Copy the buffer pointers, putting a zero word where Arrow has none.
 
     A dense array leaves ``buffers[0]`` null. Pointing our copy at zeroed
@@ -156,10 +159,14 @@ def _safe_buffers_ll(context: BaseContext, builder: ir.IRBuilder,
     No validity buffer means no nulls, so ``null_count`` is set to 0 there:
     a producer may leave it -1 ("not computed"), and the null test would then
     read bits past the single zero word.
+
+    *copy* is where the pointers go: by default a stack slot, which exists
+    once per call site, so a caller exporting in a loop passes one per array.
     """
     ptr_t = context.get_value_type(nbt.uint8).as_pointer()
     source = array.buffers
-    copy = cgutils.alloca_once(builder, ptr_t, size=n_buffers)
+    if copy is None:
+        copy = cgutils.alloca_once(builder, ptr_t, size=n_buffers)
     zero_word = cgutils.alloca_once(builder, ir.IntType(64), zfill=True)
     zero_ptr = builder.bitcast(zero_word, ptr_t)
 
@@ -192,6 +199,36 @@ def _export_into_ll(c: PythonAPI, obj: ir.Value, addr: ir.Value,
     # the slot now holds the producer's struct: make its null buffer slots safe
     proxy = c.context.make_helper(c.builder, array_type, ref=addr)
     _safe_buffers_ll(c.context, c.builder, proxy, dtype.num_buffers)
+
+
+def _unbox_children_ll(c: PythonAPI, typ: nbt.Type, obj: ir.Value,
+                       array_types: tuple[PyArrowArrayType, ...]
+                       ) -> tuple[type, ir.Value, Callable[[], None]]:
+    """Export every ``obj.column(k)`` into the struct; returns the cleanup.
+
+    Used for a ``RecordBatch``'s columns (``column``), whose count and types
+    are part of the type: one Python call per child, one export each. The
+    first element of the result is the struct proxy, the second the error
+    flag.
+    """
+    is_error_ptr = cgutils.alloca_once_value(c.builder, cgutils.false_bit)
+    model = cgutils.create_struct_proxy(typ)(c.context, c.builder)
+    base = model._getpointer()
+
+    for k, array_type in enumerate(array_types):
+        index = c.pyapi.long_from_unsigned_int(ir.Constant(cgutils.intp_t, k))
+        child = c.pyapi.call_method(obj, "column", (index,))
+        c.pyapi.decref(index)
+        _export_into_ll(c, child, cgutils.gep(c.builder, base, 0, 0, k),
+                        array_type, is_error_ptr)
+        c.pyapi.decref(child)
+
+    def cleanup():
+        for k in range(len(array_types)):
+            slot = cgutils.gep(c.builder, base, 0, 0, k)
+            _release_ll(c.builder, slot)
+
+    return model, c.builder.load(is_error_ptr), cleanup
 
 
 @nbext.unbox(PyArrowArrayType)
