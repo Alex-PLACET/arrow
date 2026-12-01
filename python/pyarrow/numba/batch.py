@@ -100,7 +100,7 @@ def batch_num_columns(batch):
 @nbext.unbox(PyArrowBatchType)
 def unbox_batch(typ: PyArrowBatchType, obj: ir.Value,
                 c: PythonAPI) -> nbext.NativeValue:
-    """Export every column's ArrowArray into the struct.
+    """Borrow every column's ArrowArray into the struct.
 
     Parameters
     ----------
@@ -111,10 +111,9 @@ def unbox_batch(typ: PyArrowBatchType, obj: ir.Value,
     c : PythonAPI
         Numba's boxing and unboxing helpers.
     """
-    model, is_error, cleanup = _unbox_children_ll(
+    model, is_error = _unbox_children_ll(
         c, typ, obj, typ.column_types)
-    return nbext.NativeValue(model._getvalue(), cleanup=cleanup,
-                             is_error=is_error)
+    return nbext.NativeValue(model._getvalue(), is_error=is_error)
 
 
 @nbext.overload(len)
