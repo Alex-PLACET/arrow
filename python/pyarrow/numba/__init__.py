@@ -120,6 +120,42 @@ One builder per supported type: the eleven scalar builders plus
 A var-width builder keeps ``[validity, offsets, data]`` and copies each value
 with one memcpy.
 
+For a column computed under a condition, ``b.append(value, valid)`` appends
+*value*, or a null when *valid* is false, without a branch: the value is
+stored either way, since a null's slot is undefined. Fixed-width builders
+only::
+
+    >>> import numpy as np
+    >>> from pyarrow.numba import Int64Builder
+    >>> @nb.njit
+    ... def squares_up_to(values, limit):
+    ...     b = Int64Builder()
+    ...     for v in values:
+    ...         b.append(v * v, v <= limit)
+    ...     return b.finish()
+    >>> squares_up_to(np.arange(5), 2).to_pylist()
+    [0, 1, 4, None, None]
+
+For a fixed-size batch, ``b.append_generated(n, kernel, args)`` computes
+directly into Arrow's buffers, with no intermediate value or mask arrays.
+The ``@nb.njit`` kernel receives ``(i, *args)`` and returns ``(value, valid)``;
+``i`` runs from zero to ``n - 1`` for each batch. Fixed-width builders only,
+including booleans. Capacity is reserved before writing; lengths and null
+count are published once on success, so a kernel exception leaves the
+previous elements intact. The kernel must not mutate the destination builder.
+
+>>> @nb.njit
+... def square_at(i, values, limit):
+...     v = values[i]
+...     return v * v, v <= limit
+>>> @nb.njit
+... def squares_batch(values, limit):
+...     b = Int64Builder()
+...     b.append_generated(len(values), square_at, (values, limit))
+...     return b.finish()
+>>> squares_batch(np.arange(5), 2).to_pylist()
+[0, 1, 4, None, None]
+
 Builders and built arrays are reference-counted by Numba's runtime: an
 unfinished builder, or a built array that is not returned, is freed with its
 last reference, and a builder may be passed to or returned from other compiled
