@@ -248,6 +248,36 @@ def _export_into_ll(c: PythonAPI, obj: ir.Value, addr: ir.Value,
     _safe_buffers_ll(c.context, c.builder, proxy, num_buffers(dtype), copy)
 
 
+def _unbox_children_ll(c: PythonAPI, typ: nbt.Type, obj: ir.Value, method: str,
+                       array_types: tuple[PyArrowArrayType, ...]
+                       ) -> tuple[type, ir.Value, Callable[[], None]]:
+    """Move every ``obj.<method>(k)`` into the struct; returns the cleanup.
+
+    Used for a ``RecordBatch``'s columns (``column``), whose count and types
+    are part of the type: one Python call per child, one export each. The
+    first element of the result is the struct proxy, the second the error
+    flag.
+    """
+    is_error_ptr = cgutils.alloca_once_value(c.builder, cgutils.false_bit)
+    model = cgutils.create_struct_proxy(typ)(c.context, c.builder)
+    base = model._getpointer()
+
+    for k, array_type in enumerate(array_types):
+        index = c.pyapi.long_from_unsigned_int(ir.Constant(cgutils.intp_t, k))
+        child = c.pyapi.call_method(obj, method, (index,))
+        c.pyapi.decref(index)
+        _export_into_ll(c, child, cgutils.gep(c.builder, base, 0, 0, k),
+                        array_type, is_error_ptr)
+        c.pyapi.decref(child)
+
+    def cleanup():
+        for k in range(len(array_types)):
+            slot = cgutils.gep(c.builder, base, 0, 0, k)
+            _release_ll(c.builder, slot)
+
+    return model, c.builder.load(is_error_ptr), cleanup
+
+
 @nbext.unbox(PyArrowArrayType)
 def unbox_array(
     typ: PyArrowArrayType, obj: ir.Value, c: PythonAPI
@@ -645,5 +675,27 @@ def array_len(arr):
 
     def impl(arr):
         return arr.length
+
+    return impl
+
+
+# An array is a column of one chunk, so code written chunk by chunk compiles
+# for both: a column of 0 or 1 chunks is typed as a plain array.
+@nbext.overload_attribute(PyArrowArrayType, "num_chunks")
+def array_num_chunks(arr):
+    def get(arr):
+        return 1
+
+    return get
+
+
+@nbext.overload_method(PyArrowArrayType, "chunk", inline="always")
+def array_chunk(arr, k):
+    if not isinstance(k, nbt.Integer):
+        return
+
+    def impl(arr, k):
+        _checked_index(k, 1)
+        return arr
 
     return impl
