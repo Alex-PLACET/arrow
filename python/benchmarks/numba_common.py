@@ -27,7 +27,7 @@ N = 1 << 20
 
 # The optional features this revision implements; ``require`` skips the
 # benchmarks of the others.
-FEATURES = frozenset({"bulk_builders", "columns"})
+FEATURES = frozenset({"boolean_reductions", "bulk_builders", "columns"})
 
 
 class Unavailable(NotImplementedError):

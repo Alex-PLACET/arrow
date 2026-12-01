@@ -56,6 +56,24 @@ bool                   ``Optional[bool]``, read from the bit-packed buffer
 Any other type (nested, dictionary, decimal256) raises ``TypeError`` when it
 is first seen, rather than reading the wrong buffer.
 
+Boolean reductions
+------------------
+Inside ``@njit``, boolean arrays and chunked columns provide ``sum()``,
+``count()``, ``any()`` and ``all()``. They reduce packed bitmap words rather
+than reading individual elements; chunks are not concatenated. Slices and
+validity bitmaps are respected, and ``any``/``all`` stop when decided.
+
+These methods skip nulls, matching Arrow's default reductions. ``sum``
+counts true values, ``count`` counts non-null values. With no non-null
+values, ``sum``, ``any`` and ``all`` return ``None``; ``count`` returns zero.
+Only the no-argument forms are supported::
+
+    >>> @nb.njit
+    ... def boolean_stats(a):
+    ...     return a.sum(), a.count(), a.any(), a.all()
+    >>> boolean_stats(pa.array([True, None, False]))
+    (1, 2, True, False)
+
 Producers
 ---------
 pyarrow arrays are accepted as they are. A ``ChunkedArray`` keeps its chunks,
@@ -179,6 +197,7 @@ A built array can be returned to Python once.
 from __future__ import annotations
 
 from . import batch, chunked  # noqa: F401  (registers their types)
+from . import boolean  # noqa: F401  (registers packed reductions)
 from ._capsule import array_from as from_any
 from .array import register_producer
 from .array_access import is_valid, string_len
