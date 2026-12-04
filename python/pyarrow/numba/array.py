@@ -19,7 +19,9 @@
 
 An array is unboxed as the C ``ArrowArray`` struct itself (by value), so the
 compiled code reads a producer's buffers without pyarrow building anything.
-The struct carries the producer's release callback; the unbox cleanup calls it
+pyarrow's own arrays are borrowed: metadata and buffer addresses point at what
+the argument owns, and ``release`` stays NULL. A generic PyCapsule producer is
+moved in instead, and the unbox cleanup calls the release callback it carries
 when the call returns.
 """
 
@@ -231,21 +233,42 @@ def _safe_buffers_ll(
 
 
 def _export_into_ll(c: PythonAPI, obj: ir.Value, addr: ir.Value,
-                    array_type: PyArrowArrayType, is_error_ptr: ir.Value,
-                    copy: ir.Value | None = None) -> None:
-    """Emit ``take_array_into(obj, addr, dtype)``; flag a NULL result.
+                    array_type: PyArrowArrayType, is_error_ptr: ir.Value) -> None:
+    """Fill the struct at *addr* from *obj*; flag an error.
 
-    *copy* is passed to ``_safe_buffers_ll``.
+    pyarrow's own array (or a one-chunk column, or a Table's first column) is
+    borrowed with one C call: metadata plus buffer addresses, no per-argument
+    Python helper, dtype or address boxing, and ``release`` stays NULL because
+    the buffers belong to the argument, which outlives the call. A producer on
+    the PyCapsule protocols goes through ``take_array_into`` instead, whose
+    struct carries its own release callback.
     """
+    builder = c.builder
     dtype = array_type.arrow_type
-    ret = _call_ll(c, take_array_into, addr, dtype, obj)
-    with c.builder.if_then(cgutils.is_null(c.builder, ret)):
-        c.builder.store(cgutils.true_bit, is_error_ptr)
-    c.pyapi.decref(ret)       # Py_DecRef ignores NULL
+    n_buffers = num_buffers(dtype)
+    ptr_t = c.context.get_value_type(nbt.uint8).as_pointer()
+    # the slot the buffer pointers go in: set by either path below
+    copy = cgutils.alloca_once(builder, ptr_t, size=n_buffers)
 
-    # the slot now holds the producer's struct: make its null buffer slots safe
-    proxy = c.context.make_helper(c.builder, array_type, ref=addr)
-    _safe_buffers_ll(c.context, c.builder, proxy, num_buffers(dtype), copy)
+    borrow = get_pyarrow_cpp_func(builder, "PyArrow_BorrowArray")
+    ret = builder.call(borrow, [
+        builder.bitcast(obj, cgutils.voidptr_t),
+        ir.Constant(cgutils.int32_t, n_buffers),
+        builder.bitcast(addr, cgutils.voidptr_t),
+        builder.bitcast(copy, cgutils.voidptr_t),
+    ])
+    with builder.if_then(builder.icmp_signed("<", ret, ret.type(0)),
+                         likely=False):
+        builder.store(cgutils.true_bit, is_error_ptr)
+
+    # 0: not pyarrow's own array (or a multi-chunk column): keep ownership
+    with builder.if_then(builder.icmp_signed("==", ret, ret.type(0))):
+        legacy = _call_ll(c, take_array_into, addr, dtype, obj)
+        with builder.if_then(cgutils.is_null(builder, legacy)):
+            builder.store(cgutils.true_bit, is_error_ptr)
+        c.pyapi.decref(legacy)       # Py_DecRef ignores NULL
+        proxy = c.context.make_helper(builder, array_type, ref=addr)
+        _safe_buffers_ll(c.context, builder, proxy, n_buffers, copy)
 
 
 def _unbox_children_ll(c: PythonAPI, typ: nbt.Type, obj: ir.Value, method: str,
@@ -296,11 +319,12 @@ def unbox_array(
     """
     is_error_ptr = cgutils.alloca_once_value(c.builder, cgutils.false_bit)
     c_array = cgutils.create_struct_proxy(typ)(c.context, c.builder)
-    # _capsule.take_array_into moves the producer's ArrowArray into this
-    # struct
+    # one C call for pyarrow's own array; a generic producer still goes
+    # through _capsule.take_array_into, whose struct carries a release
     _export_into_ll(c, obj, c_array._getpointer(), typ, is_error_ptr)
 
     def cleanup():
+        # a borrowed struct has no release callback; this is a no-op
         _release_ll(c.builder, c_array._getpointer())
 
     return nbext.NativeValue(

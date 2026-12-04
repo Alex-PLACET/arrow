@@ -62,4 +62,28 @@ int32_t PyArrow_MakeAndExportArray(int32_t type_id, int64_t length, int64_t null
 ARROW_PYTHON_EXPORT
 void PyArrow_ReleaseArray(ArrowArray* array);
 
+// Fast boundary for a pa.Array, a single-chunk ChunkedArray, or a Table's
+// first column: fills *out* with the array's metadata and *buffers* with its
+// buffer addresses (a shared zero word where Arrow has none), and leaves
+// ``release`` null. The buffers belong to *obj*, which the caller must keep
+// alive for as long as the struct is read; nothing here may escape the call.
+// Returns 1 when filled, 0 for a value on the generic producer path, -1 on a
+// Python error.
+ARROW_PYTHON_EXPORT
+int32_t PyArrow_BorrowArray(PyObject* obj, int32_t n_buffers, ArrowArray* out,
+                            const void** buffers);
+
+// Every chunk of a ChunkedArray, or of a Table's first column, as borrowed
+// descriptors: one malloc holds the structs, their starts, and per-chunk
+// buffer pointers; the caller frees it with ``PyArrow_FreeBorrowedChunks``,
+// and no descriptor's release is set. Returns 1 when filled (*out_n chunks,
+// *out_length total), 0 for the generic path, -1 on a Python error.
+// Output pointers and counts are cleared on failure.
+ARROW_PYTHON_EXPORT
+int32_t PyArrow_BorrowChunks(PyObject* obj, int32_t n_buffers, ArrowArray** out_chunks,
+                             int64_t** out_starts, int64_t* out_n, int64_t* out_length);
+
+ARROW_PYTHON_EXPORT
+void PyArrow_FreeBorrowedChunks(ArrowArray* chunks);
+
 }  // extern "C"
