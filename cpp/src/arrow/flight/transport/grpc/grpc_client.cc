@@ -52,6 +52,7 @@
 #include "arrow/flight/client_auth.h"
 #include "arrow/flight/client_middleware.h"
 #include "arrow/flight/cookie_internal.h"
+#include "arrow/flight/flight_data_decoder.h"
 #include "arrow/flight/middleware.h"
 #include "arrow/flight/serialization_internal.h"
 #include "arrow/flight/transport.h"
@@ -700,6 +701,231 @@ class UnaryUnaryAsyncCall : public ::grpc::ClientUnaryReactor, public internal::
   }
 };
 
+class DoGetAsyncCall;
+
+/// Hands what the decoder produces to the DoGet call that owns it.
+class DoGetDecoderListener final : public AsyncFlightDataListener {
+ public:
+  explicit DoGetDecoderListener(DoGetAsyncCall* call) : call_(call) {}
+
+  using AsyncFlightDataListener::OnSchemaDecoded;
+  Status OnSchemaDecoded(std::shared_ptr<Schema> schema) override;
+  Future<> OnNext(FlightStreamChunk chunk) override;
+
+ private:
+  DoGetAsyncCall* call_;
+};
+
+// The pointer bitcast hack below causes legitimate warnings, silence them.
+#  ifndef _WIN32
+#    pragma GCC diagnostic push
+#    pragma GCC diagnostic ignored "-Wstrict-aliasing"
+#  endif
+
+/// An async DoGet paced by AsyncFlightStreamListener::RequestNext().
+///
+/// The hold taken in Start() is released exactly once, from OnReadDone(), when
+/// reading stops for good (end of stream, cancel or decode failure): pausing
+/// for a request keeps it, so OnDone() never fires with messages left unread.
+/// User callbacks never run with mu_ held, and gRPC ops are started after
+/// releasing it.
+class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
+                       public internal::AsyncRpc {
+ public:
+  ClientRpc rpc;
+  pb::Ticket pb_ticket;
+
+  DoGetAsyncCall(const FlightCallOptions& options,
+                 std::shared_ptr<AsyncFlightStreamListener> listener,
+                 std::shared_ptr<GrpcGarbageBin> garbage_bin)
+      : rpc(options),
+        listener_(std::move(listener)),
+        garbage_bin_(std::move(garbage_bin)),
+        memory_manager_(options.memory_manager),
+        decoder_listener_(std::make_shared<DoGetDecoderListener>(this)),
+        decoder_(decoder_listener_, options.read_options) {}
+
+  void Start() {
+    AddHold();
+    StartRead(Cast(&read_data_));
+    StartCall();
+  }
+
+  void RequestNext() override {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (done_ || cancelled_ || failed_ || end_of_stream_ || requested_) return;
+      requested_ = true;
+      // The read in flight, or the one being processed, picks the request up.
+      if (reading_) return;
+      reading_ = true;
+    }
+    StartRead(Cast(&read_data_));
+  }
+
+  void TryCancel() override {
+    bool start;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (done_) return;
+      cancelled_ = true;
+      start = !reading_;
+      reading_ = true;
+    }
+    rpc.context.TryCancel();
+    // A paused call has no read whose completion could release the hold.
+    if (start) StartRead(Cast(&read_data_));
+  }
+
+  void OnReadDone(bool ok) override {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (cancelled_ || !ok) {
+        if (!cancelled_) end_of_stream_ = true;
+        reading_ = false;
+        ok = false;
+      }
+    }
+    if (!ok) {
+      RemoveHold();
+      return;
+    }
+    if (memory_manager_ && read_data_.body) {
+      auto body = Buffer::ViewOrCopy(read_data_.body, memory_manager_);
+      if (!body.ok()) {
+        Fail(body.status());
+        return;
+      }
+      read_data_.body = body.MoveValueUnsafe();
+    }
+    auto fut = decoder_.Consume(std::move(read_data_));
+    read_data_ = internal::FlightData{};
+    // DoGetDecoderListener only returns finished futures.
+    DCHECK(fut.is_finished());
+    if (!fut.status().ok()) {
+      Fail(fut.status());
+      return;
+    }
+    {
+      std::unique_lock<std::mutex> lock(mu_);
+      if (cancelled_) {
+        reading_ = false;
+        lock.unlock();
+        RemoveHold();
+        return;
+      }
+      if (schema_seen_ && !requested_) {
+        reading_ = false;
+        return;
+      }
+    }
+    StartRead(Cast(&read_data_));
+  }
+
+  void OnDone(const ::grpc::Status& status) override {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      done_ = true;
+    }
+    Status final_status;
+    if (failed_) {
+      // The gRPC status is the cancellation Fail() caused.
+      final_status = std::move(client_status_);
+    } else if (!status.ok()) {
+      // Same mapping as the sync DoGet, which recovers the server's Arrow status.
+      final_status = FromGrpcStatus(status, &rpc.context);
+    } else if (!schema_seen_) {
+      final_status =
+          MakeFlightError(FlightStatusCode::Internal, "Server never sent a data message");
+    } else {
+      final_status = decoder_.Finish();
+    }
+    auto listener = std::move(listener_);
+    listener->OnFinish(std::move(final_status));
+    // ReleaseAsyncRpc may trigger destruction, so Finish() first
+    finished.Finish();
+    // Instead of potentially destructing gRPC resources here,
+    // transfer it to a dedicated background thread
+    garbage_bin_->Dispose(
+        flight::internal::ClientTransport::ReleaseAsyncRpc(listener.get()));
+  }
+
+  Status DeliverSchema(std::shared_ptr<Schema> schema) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      schema_seen_ = true;
+      if (cancelled_) return Status::OK();
+    }
+    listener_->OnSchema(std::move(schema));
+    return Status::OK();
+  }
+
+  void DeliverChunk(FlightStreamChunk chunk) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      // Unrequested chunks are app_metadata sent before the first request (on
+      // the schema message, say), which the sync reader discards too.
+      if (cancelled_ || !requested_) return;
+      requested_ = false;
+    }
+    listener_->OnNext(std::move(chunk));
+  }
+
+ private:
+  /// Only called from OnReadDone(): reading stops and the RPC is cancelled.
+  void Fail(Status st) {
+    client_status_ = std::move(st);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      failed_ = true;
+      reading_ = false;
+    }
+    rpc.context.TryCancel();
+    RemoveHold();
+  }
+
+  /// Pretend to be pb::FlightData and intercept in SerializationTraits
+  static pb::FlightData* Cast(internal::FlightData* data) {
+    return reinterpret_cast<pb::FlightData*>(data);
+  }
+
+  std::shared_ptr<AsyncFlightStreamListener> listener_;
+  std::shared_ptr<GrpcGarbageBin> garbage_bin_;
+  std::shared_ptr<MemoryManager> memory_manager_;
+  std::shared_ptr<DoGetDecoderListener> decoder_listener_;
+  AsyncFlightMessageDecoder decoder_;
+  internal::FlightData read_data_;
+  Status client_status_;
+
+  std::mutex mu_;
+  /// A read is outstanding or its completion is being processed. Start()
+  /// always reads, so this starts true: a RequestNext() or TryCancel() racing
+  /// with Start() must not start a second read.
+  bool reading_ = true;
+  bool requested_ = false;
+  bool schema_seen_ = false;
+  bool cancelled_ = false;
+  bool failed_ = false;
+  bool end_of_stream_ = false;
+  bool done_ = false;
+
+  // Destruct last
+  FinishedFlag finished;
+};
+
+#  ifndef _WIN32
+#    pragma GCC diagnostic pop
+#  endif
+
+Status DoGetDecoderListener::OnSchemaDecoded(std::shared_ptr<Schema> schema) {
+  return call_->DeliverSchema(std::move(schema));
+}
+
+Future<> DoGetDecoderListener::OnNext(FlightStreamChunk chunk) {
+  call_->DeliverChunk(std::move(chunk));
+  return Future<>::MakeFinished();
+}
+
 #  define LISTENER_NOT_OK(LISTENER, EXPR)                 \
     if (auto arrow_status = (EXPR); !arrow_status.ok()) { \
       (LISTENER)->OnFinish(std::move(arrow_status));      \
@@ -1072,10 +1298,21 @@ class GrpcClientImpl : public internal::ClientTransport {
 
     stub_->experimental_async()->GetFlightInfo(&call->rpc.context, &call->pb_request,
                                                &call->pb_response, call.get());
+    auto* raw = call.get();
     ClientTransport::SetAsyncRpc(listener.get(), std::move(call));
-    arrow::internal::checked_cast<AsyncCall*>(
-        ClientTransport::GetAsyncRpc(listener.get()))
-        ->StartCall();
+    raw->StartCall();
+  }
+
+  void DoGetAsync(const FlightCallOptions& options, const Ticket& ticket,
+                  std::shared_ptr<AsyncFlightStreamListener> listener) override {
+    auto call = std::make_unique<DoGetAsyncCall>(options, listener, garbage_bin_);
+    LISTENER_NOT_OK(listener, internal::ToProto(ticket, &call->pb_ticket));
+    LISTENER_NOT_OK(listener, call->rpc.SetToken(auth_handler_.get()));
+
+    stub_->experimental_async()->DoGet(&call->rpc.context, &call->pb_ticket, call.get());
+    auto* raw = call.get();
+    ClientTransport::SetAsyncRpc(listener.get(), std::move(call));
+    raw->Start();
   }
 
   Status CheckAsyncSupport() const override { return Status::OK(); }
@@ -1083,6 +1320,11 @@ class GrpcClientImpl : public internal::ClientTransport {
   void GetFlightInfoAsync(const FlightCallOptions& options,
                           const FlightDescriptor& descriptor,
                           std::shared_ptr<AsyncListener<FlightInfo>> listener) override {
+    listener->OnFinish(CheckAsyncSupport());
+  }
+
+  void DoGetAsync(const FlightCallOptions& options, const Ticket& ticket,
+                  std::shared_ptr<AsyncFlightStreamListener> listener) override {
     listener->OnFinish(CheckAsyncSupport());
   }
 

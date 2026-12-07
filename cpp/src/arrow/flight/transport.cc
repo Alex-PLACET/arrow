@@ -80,6 +80,10 @@ void ClientTransport::GetFlightInfoAsync(
     std::shared_ptr<AsyncListener<FlightInfo>> listener) {
   listener->OnFinish(Status::NotImplemented("Async GetFlightInfo for this transport"));
 }
+void ClientTransport::DoGetAsync(const FlightCallOptions& options, const Ticket& ticket,
+                                 std::shared_ptr<AsyncFlightStreamListener> listener) {
+  listener->OnFinish(Status::NotImplemented("Async DoGet for this transport"));
+}
 Status ClientTransport::PollFlightInfo(const FlightCallOptions& options,
                                        const FlightDescriptor& descriptor,
                                        std::unique_ptr<PollInfo>* info) {
@@ -108,12 +112,15 @@ Status ClientTransport::DoExchange(const FlightCallOptions& options,
 }
 void ClientTransport::SetAsyncRpc(AsyncListenerBase* listener,
                                   std::unique_ptr<AsyncRpc>&& rpc) {
+  std::lock_guard<std::mutex> lock(listener->rpc_mutex_);
   listener->rpc_state_ = std::move(rpc);
 }
 AsyncRpc* ClientTransport::GetAsyncRpc(AsyncListenerBase* listener) {
+  std::lock_guard<std::mutex> lock(listener->rpc_mutex_);
   return listener->rpc_state_.get();
 }
 std::unique_ptr<AsyncRpc> ClientTransport::ReleaseAsyncRpc(AsyncListenerBase* listener) {
+  std::lock_guard<std::mutex> lock(listener->rpc_mutex_);
   return std::move(listener->rpc_state_);
 }
 

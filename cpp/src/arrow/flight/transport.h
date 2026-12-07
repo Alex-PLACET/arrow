@@ -186,6 +186,8 @@ class ARROW_FLIGHT_EXPORT ClientTransport {
   virtual void GetFlightInfoAsync(const FlightCallOptions& options,
                                   const FlightDescriptor& descriptor,
                                   std::shared_ptr<AsyncListener<FlightInfo>> listener);
+  virtual void DoGetAsync(const FlightCallOptions& options, const Ticket& ticket,
+                          std::shared_ptr<AsyncFlightStreamListener> listener);
   virtual Status PollFlightInfo(const FlightCallOptions& options,
                                 const FlightDescriptor& descriptor,
                                 std::unique_ptr<PollInfo>* info);
@@ -260,6 +262,8 @@ class ARROW_FLIGHT_EXPORT AsyncRpc {
   virtual ~AsyncRpc() = default;
   /// \brief Request cancellation of the RPC.
   virtual void TryCancel() {}
+  /// \brief Ask for the next streamed message. Only needed for DoGet.
+  virtual void RequestNext() {}
 
   /// Only needed for DoPut/DoExchange
   virtual void Begin(const FlightDescriptor& descriptor, std::shared_ptr<Schema> schema) {

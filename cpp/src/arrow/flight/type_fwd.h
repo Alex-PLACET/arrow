@@ -27,6 +27,7 @@ struct ActionType;
 template <typename T>
 class AsyncListener;
 class AsyncListenerBase;
+class AsyncFlightStreamListener;
 class AsyncRpc;
 struct BasicAuth;
 class ClientAuthHandler;
