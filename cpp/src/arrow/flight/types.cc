@@ -1211,8 +1211,16 @@ TransportStatusDetail::Unwrap(const Status& status) {
 AsyncListenerBase::AsyncListenerBase() = default;
 AsyncListenerBase::~AsyncListenerBase() = default;
 void AsyncListenerBase::TryCancel() {
+  std::lock_guard<std::mutex> lock(rpc_mutex_);
   if (rpc_state_) {
     rpc_state_->TryCancel();
+  }
+}
+
+void AsyncFlightStreamListener::RequestNext() {
+  std::lock_guard<std::mutex> lock(rpc_mutex_);
+  if (rpc_state_) {
+    rpc_state_->RequestNext();
   }
 }
 

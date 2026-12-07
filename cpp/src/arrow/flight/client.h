@@ -343,6 +343,17 @@ class ARROW_FLIGHT_EXPORT FlightClient {
     return DoGet({}, ticket);
   }
 
+  /// \brief Asynchronous DoGet.
+  /// \param[in] options Per-RPC options (read_options and memory_manager apply)
+  /// \param[in] ticket The flight ticket to use
+  /// \param[in] listener Callbacks for the schema, each requested chunk and completion
+  void DoGetAsync(const FlightCallOptions& options, const Ticket& ticket,
+                  std::shared_ptr<AsyncFlightStreamListener> listener);
+  void DoGetAsync(const Ticket& ticket,
+                  std::shared_ptr<AsyncFlightStreamListener> listener) {
+    return DoGetAsync({}, ticket, std::move(listener));
+  }
+
   /// \brief DoPut return value
   struct DoPutResult {
     /// \brief a writer to write record batches to
