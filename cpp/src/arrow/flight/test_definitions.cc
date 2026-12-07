@@ -2016,5 +2016,29 @@ void AsyncClientTest::TestDoGetCancel() {
   ASSERT_TRUE(listener->chunks.empty());
 }
 
+void AsyncClientTest::TestDoGetDecodeError() {
+  // The client fails to decode the schema: the call ends with that error.
+  FlightCallOptions options;
+  options.read_options.included_fields = {99};
+  auto listener = std::make_shared<DoGetListener>();
+  client_->DoGetAsync(options, Ticket{"ticket-ints-1"}, listener);
+  EXPECT_FINISHES_AND_RAISES_WITH_MESSAGE_THAT(
+      Invalid, ::testing::HasSubstr("Out of bounds field index"), listener->finished);
+  ASSERT_FALSE(listener->schema.is_finished());
+  ASSERT_TRUE(listener->chunks.empty());
+}
+
+void AsyncClientTest::TestDoGetDictionaries() {
+  RecordBatchVector expected;
+  ASSERT_OK(ExampleDictBatches(&expected));
+  auto listener = std::make_shared<DoGetListener>();
+  client_->DoGetAsync(Ticket{"ticket-dicts-1"}, listener);
+  ASSERT_FINISHES_OK(listener->finished);
+  ASSERT_EQ(expected.size(), listener->chunks.size());
+  for (size_t i = 0; i < expected.size(); i++) {
+    AssertBatchesEqual(*expected[i], *listener->chunks[i].data);
+  }
+}
+
 }  // namespace flight
 }  // namespace arrow
