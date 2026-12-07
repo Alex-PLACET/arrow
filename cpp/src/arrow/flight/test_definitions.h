@@ -303,6 +303,8 @@ class ARROW_FLIGHT_EXPORT AsyncClientTest : public FlightTest {
   void TestDoGet();
   void TestDoGetErrors();
   void TestDoGetCancel();
+  void TestDoGetDecodeError();
+  void TestDoGetDictionaries();
 
  private:
   std::unique_ptr<FlightClient> client_;
@@ -318,7 +320,9 @@ class ARROW_FLIGHT_EXPORT AsyncClientTest : public FlightTest {
   TEST_F(FIXTURE, DISABLED_TestListenerLifetime) { TestListenerLifetime(); }    \
   TEST_F(FIXTURE, TestDoGet) { TestDoGet(); }                                   \
   TEST_F(FIXTURE, TestDoGetErrors) { TestDoGetErrors(); }                       \
-  TEST_F(FIXTURE, TestDoGetCancel) { TestDoGetCancel(); }
+  TEST_F(FIXTURE, TestDoGetCancel) { TestDoGetCancel(); }                       \
+  TEST_F(FIXTURE, TestDoGetDecodeError) { TestDoGetDecodeError(); }             \
+  TEST_F(FIXTURE, TestDoGetDictionaries) { TestDoGetDictionaries(); }
 
 }  // namespace flight
 }  // namespace arrow
