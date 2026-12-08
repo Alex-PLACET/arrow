@@ -44,9 +44,12 @@ class ARROW_FLIGHT_EXPORT AsyncListenerBase {
   /// already ended. A callback that is already running still completes.
   void TryCancel();
 
+ protected:
+  /// \brief Request another message from the transport.
+  void RequestNextImpl();
+
  private:
   friend class arrow::flight::internal::ClientTransport;
-  friend class AsyncFlightStreamListener;
 
   /// Guards rpc_state_. It may be held while calling into the AsyncRpc;
   /// transports never take it (via SetAsyncRpc/ReleaseAsyncRpc) while
@@ -80,6 +83,21 @@ class ARROW_FLIGHT_EXPORT AsyncListener : public AsyncListenerBase {
   virtual void OnFinish(Status status) = 0;
 };
 
+/// \brief A listener whose messages are requested one at a time.
+///
+/// Each RequestNext() is answered by exactly one OnNext() or by OnFinish().
+/// Callbacks run on transport threads, never concurrently with each other, and
+/// must not block. RequestNext() and TryCancel() may be called from any thread,
+/// including from inside a callback. A stream that is neither read to the end
+/// nor cancelled stays open: call TryCancel() to abandon it.
+template <typename T>
+class AsyncStreamListener : public AsyncListener<T> {
+ public:
+  /// \brief Request the next message. At most one request is outstanding: a call
+  /// made while one is pending, or after TryCancel() or OnFinish(), is ignored.
+  void RequestNext() { this->RequestNextImpl(); }
+};
+
 /// \brief Callbacks for an async DoGet, paced by the application.
 ///
 /// OnSchema() fires once, unrequested, as soon as the schema arrives. After
@@ -91,14 +109,10 @@ class ARROW_FLIGHT_EXPORT AsyncListener : public AsyncListenerBase {
 /// including from inside a callback. A stream that is neither read to the end
 /// nor cancelled stays open: call TryCancel() to abandon it.
 class ARROW_FLIGHT_EXPORT AsyncFlightStreamListener
-    : public AsyncListener<FlightStreamChunk> {
+    : public AsyncStreamListener<FlightStreamChunk> {
  public:
   /// \brief Called once with the stream's schema, before any OnNext().
   virtual void OnSchema(std::shared_ptr<Schema> schema) = 0;
-  /// \brief Request the next chunk. At most one request is outstanding: a call
-  /// made while one is pending, or after TryCancel() or OnFinish(), is ignored.
-  /// May be called before OnSchema().
-  void RequestNext();
 };
 
 /// @}

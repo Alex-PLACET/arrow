@@ -1217,7 +1217,7 @@ void AsyncListenerBase::TryCancel() {
   }
 }
 
-void AsyncFlightStreamListener::RequestNext() {
+void AsyncListenerBase::RequestNextImpl() {
   std::lock_guard<std::mutex> lock(rpc_mutex_);
   if (rpc_state_) {
     rpc_state_->RequestNext();

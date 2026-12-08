@@ -178,8 +178,15 @@ class ARROW_FLIGHT_EXPORT ClientTransport {
       const std::string& password);
   virtual Status DoAction(const FlightCallOptions& options, const Action& action,
                           std::unique_ptr<ResultStream>* results);
+  /// Perform an action asynchronously.
+  virtual void DoActionAsync(const FlightCallOptions& options, const Action& action,
+                             std::shared_ptr<AsyncStreamListener<Result>> listener);
   virtual Status ListActions(const FlightCallOptions& options,
                              std::vector<ActionType>* actions);
+  /// List actions asynchronously.
+  virtual void ListActionsAsync(
+      const FlightCallOptions& options,
+      std::shared_ptr<AsyncStreamListener<ActionType>> listener);
   virtual Status GetFlightInfo(const FlightCallOptions& options,
                                const FlightDescriptor& descriptor,
                                std::unique_ptr<FlightInfo>* info);
@@ -203,6 +210,10 @@ class ARROW_FLIGHT_EXPORT ClientTransport {
                               std::shared_ptr<AsyncListener<SchemaResult>> listener);
   virtual Status ListFlights(const FlightCallOptions& options, const Criteria& criteria,
                              std::unique_ptr<FlightListing>* listing);
+  /// List flights asynchronously.
+  virtual void ListFlightsAsync(
+      const FlightCallOptions& options, const Criteria& criteria,
+      std::shared_ptr<AsyncStreamListener<FlightInfo>> listener);
   virtual Status DoGet(const FlightCallOptions& options, const Ticket& ticket,
                        std::unique_ptr<ClientDataStream>* stream);
   virtual Status DoPut(const FlightCallOptions& options,

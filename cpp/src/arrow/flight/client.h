@@ -226,6 +226,15 @@ class ARROW_FLIGHT_EXPORT FlightClient {
     return DoAction({}, action);
   }
 
+  /// \brief Perform an action asynchronously, pacing results with the listener.
+  void DoActionAsync(const FlightCallOptions& options, const Action& action,
+                     std::shared_ptr<AsyncStreamListener<Result>> listener);
+  /// \brief Perform an action asynchronously with default options.
+  void DoActionAsync(const Action& action,
+                     std::shared_ptr<AsyncStreamListener<Result>> listener) {
+    DoActionAsync({}, action, std::move(listener));
+  }
+
   /// \brief Perform the CancelFlightInfo action, returning a
   /// CancelFlightInfoResult
   ///
@@ -258,6 +267,14 @@ class ARROW_FLIGHT_EXPORT FlightClient {
   arrow::Result<std::vector<ActionType>> ListActions(const FlightCallOptions& options);
   arrow::Result<std::vector<ActionType>> ListActions() {
     return ListActions(FlightCallOptions());
+  }
+
+  /// \brief List actions asynchronously, pacing results with the listener.
+  void ListActionsAsync(const FlightCallOptions& options,
+                        std::shared_ptr<AsyncStreamListener<ActionType>> listener);
+  /// \brief List actions asynchronously with default options.
+  void ListActionsAsync(std::shared_ptr<AsyncStreamListener<ActionType>> listener) {
+    ListActionsAsync({}, std::move(listener));
   }
 
   /// \brief Request access plan for a single flight, which may be an existing
@@ -365,6 +382,15 @@ class ARROW_FLIGHT_EXPORT FlightClient {
   /// \return Arrow result with an iterator that returns a FlightInfo for each flight
   arrow::Result<std::unique_ptr<FlightListing>> ListFlights(
       const FlightCallOptions& options, const Criteria& criteria);
+
+  /// \brief List flights asynchronously, pacing results with the listener.
+  void ListFlightsAsync(const FlightCallOptions& options, const Criteria& criteria,
+                        std::shared_ptr<AsyncStreamListener<FlightInfo>> listener);
+  /// \brief List flights asynchronously with default options.
+  void ListFlightsAsync(const Criteria& criteria,
+                        std::shared_ptr<AsyncStreamListener<FlightInfo>> listener) {
+    ListFlightsAsync({}, criteria, std::move(listener));
+  }
 
   /// \brief Given a flight ticket and schema, request to be sent the
   /// stream. Returns record batch stream reader
