@@ -721,6 +721,18 @@ arrow::Result<SchemaResult> FromProtoValue(const pb::SchemaResult& pb) {
   return result;
 }
 
+arrow::Result<Result> FromProtoValue(const pb::Result& pb) {
+  Result result;
+  RETURN_NOT_OK(internal::FromProto(pb, &result));
+  return result;
+}
+
+arrow::Result<ActionType> FromProtoValue(const pb::ActionType& pb) {
+  ActionType result;
+  RETURN_NOT_OK(internal::FromProto(pb, &result));
+  return result;
+}
+
 template <typename Result, typename Request, typename Response>
 class UnaryUnaryAsyncCall : public ::grpc::ClientUnaryReactor, public internal::AsyncRpc {
  public:
@@ -999,6 +1011,153 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
   bool schema_seen_ = false;
   bool cancelled_ = false;
   /// Set with cancelled_ when the deadline alarm cancelled the call.
+  bool timed_out_ = false;
+  bool failed_ = false;
+  bool end_of_stream_ = false;
+  DeadlineAlarm alarm_;
+
+ public:
+  // Destruct last
+  FinishedFlag finished;
+};
+
+/// A server stream that reads only when requested.
+template <typename T, typename Request, typename Response>
+class StreamingAsyncCall : public ::grpc::ClientReadReactor<Response>,
+                           public internal::AsyncRpc {
+ public:
+  ClientRpc rpc;
+  Request pb_request;
+
+  StreamingAsyncCall(const FlightCallOptions& options,
+                     std::shared_ptr<AsyncStreamListener<T>> listener,
+                     std::shared_ptr<GrpcGarbageBin> garbage_bin)
+      : rpc(options),
+        listener_(std::move(listener)),
+        garbage_bin_(std::move(garbage_bin)) {}
+
+  void Start() {
+    this->AddHold();
+    alarm_.Arm(this, rpc.context, [this] { Cancel(/*timed_out=*/true); });
+    bool read;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      started_ = true;
+      read = reading_ = requested_ || cancelled_;
+    }
+    if (read) this->StartRead(&pb_response_);
+    this->StartCall();
+  }
+
+  Status RequestNext() override {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (cancelled_ || failed_ || end_of_stream_) {
+        return Status::Invalid("The stream has ended or was cancelled");
+      }
+      if (requested_) return Status::Invalid("A read is already pending");
+      requested_ = true;
+      if (!started_ || reading_) return Status::OK();
+      reading_ = true;
+    }
+    this->StartRead(&pb_response_);
+    return Status::OK();
+  }
+
+  void TryCancel() override { Cancel(/*timed_out=*/false); }
+
+  void OnReadDone(bool ok) override {
+    {
+      std::unique_lock<std::mutex> lock(mu_);
+      if (cancelled_ || !ok) {
+        if (!ok) end_of_stream_ = !cancelled_;
+        reading_ = false;
+        lock.unlock();
+        EndReads();
+        return;
+      }
+    }
+    auto value = FromProtoValue(pb_response_);
+    if (!value.ok()) {
+      client_status_ = value.status();
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        failed_ = true;
+        reading_ = false;
+      }
+      rpc.context.TryCancel();
+      EndReads();
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      requested_ = false;
+    }
+    listener_->OnNext(value.MoveValueUnsafe());
+    {
+      std::unique_lock<std::mutex> lock(mu_);
+      if (cancelled_) {
+        reading_ = false;
+        lock.unlock();
+        EndReads();
+        return;
+      }
+      if (!requested_) {
+        reading_ = false;
+        return;
+      }
+    }
+    this->StartRead(&pb_response_);
+  }
+
+  void OnDone(const ::grpc::Status& status) override {
+    bool cancelled, timed_out;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      cancelled = cancelled_;
+      timed_out = timed_out_;
+    }
+    auto final = failed_     ? std::move(client_status_)
+                 : cancelled ? AbandonedStreamStatus(status, timed_out, &rpc.context)
+                             : FromGrpcStatus(status, &rpc.context);
+    auto listener = std::move(listener_);
+    listener->OnFinish(std::move(final));
+    finished.Finish();
+    garbage_bin_->Dispose(internal::ClientTransport::ReleaseAsyncRpc(listener.get()));
+  }
+
+ private:
+  /// Cancel the RPC, unless reading already stopped: the read hold is gone
+  /// then, and a read started outside a reaction could outlive the call.
+  void Cancel(bool timed_out) {
+    bool start = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (cancelled_ || failed_ || end_of_stream_) return;
+      cancelled_ = true;
+      timed_out_ = timed_out;
+      // An idle call has no read whose completion could release the hold.
+      if (started_ && !reading_) start = reading_ = true;
+    }
+    rpc.context.TryCancel();
+    if (start) this->StartRead(&pb_response_);
+  }
+
+  /// Reading stopped for good: release the read hold and the alarm's.
+  void EndReads() {
+    alarm_.Disarm();
+    this->RemoveHold();
+  }
+
+  std::shared_ptr<AsyncStreamListener<T>> listener_;
+  std::shared_ptr<GrpcGarbageBin> garbage_bin_;
+  Response pb_response_;
+  Status client_status_;
+  std::mutex mu_;
+  bool started_ = false;
+  bool reading_ = false;
+  bool requested_ = false;
+  bool cancelled_ = false;
   bool timed_out_ = false;
   bool failed_ = false;
   bool end_of_stream_ = false;
@@ -1429,6 +1588,46 @@ class GrpcClientImpl : public internal::ClientTransport {
     raw->StartCall();
   }
 
+  void ListFlightsAsync(
+      const FlightCallOptions& options, const Criteria& criteria,
+      std::shared_ptr<AsyncStreamListener<FlightInfo>> listener) override {
+    using Call = StreamingAsyncCall<FlightInfo, pb::Criteria, pb::FlightInfo>;
+    auto call = std::make_unique<Call>(options, listener, garbage_bin_);
+    LISTENER_NOT_OK(call, listener, internal::ToProto(criteria, &call->pb_request));
+    LISTENER_NOT_OK(call, listener, call->rpc.SetToken(auth_handler_.get()));
+    stub_->experimental_async()->ListFlights(&call->rpc.context, &call->pb_request,
+                                             call.get());
+    auto* raw = call.get();
+    ClientTransport::SetAsyncRpc(listener.get(), std::move(call));
+    raw->Start();
+  }
+
+  void DoActionAsync(const FlightCallOptions& options, const Action& action,
+                     std::shared_ptr<AsyncStreamListener<Result>> listener) override {
+    using Call = StreamingAsyncCall<Result, pb::Action, pb::Result>;
+    auto call = std::make_unique<Call>(options, listener, garbage_bin_);
+    LISTENER_NOT_OK(call, listener, internal::ToProto(action, &call->pb_request));
+    LISTENER_NOT_OK(call, listener, call->rpc.SetToken(auth_handler_.get()));
+    stub_->experimental_async()->DoAction(&call->rpc.context, &call->pb_request,
+                                          call.get());
+    auto* raw = call.get();
+    ClientTransport::SetAsyncRpc(listener.get(), std::move(call));
+    raw->Start();
+  }
+
+  void ListActionsAsync(
+      const FlightCallOptions& options,
+      std::shared_ptr<AsyncStreamListener<ActionType>> listener) override {
+    using Call = StreamingAsyncCall<ActionType, pb::Empty, pb::ActionType>;
+    auto call = std::make_unique<Call>(options, listener, garbage_bin_);
+    LISTENER_NOT_OK(call, listener, call->rpc.SetToken(auth_handler_.get()));
+    stub_->experimental_async()->ListActions(&call->rpc.context, &call->pb_request,
+                                             call.get());
+    auto* raw = call.get();
+    ClientTransport::SetAsyncRpc(listener.get(), std::move(call));
+    raw->Start();
+  }
+
   void DoGetAsync(const FlightCallOptions& options, const Ticket& ticket,
                   std::shared_ptr<AsyncFlightStreamListener> listener) override {
     auto call = std::make_unique<DoGetAsyncCall>(options, listener, garbage_bin_);
@@ -1458,6 +1657,23 @@ class GrpcClientImpl : public internal::ClientTransport {
   void GetSchemaAsync(const FlightCallOptions& options,
                       const FlightDescriptor& descriptor,
                       std::shared_ptr<AsyncListener<SchemaResult>> listener) override {
+    listener->OnFinish(CheckAsyncSupport());
+  }
+
+  void ListFlightsAsync(
+      const FlightCallOptions& options, const Criteria& criteria,
+      std::shared_ptr<AsyncStreamListener<FlightInfo>> listener) override {
+    listener->OnFinish(CheckAsyncSupport());
+  }
+
+  void DoActionAsync(const FlightCallOptions& options, const Action& action,
+                     std::shared_ptr<AsyncStreamListener<Result>> listener) override {
+    listener->OnFinish(CheckAsyncSupport());
+  }
+
+  void ListActionsAsync(
+      const FlightCallOptions& options,
+      std::shared_ptr<AsyncStreamListener<ActionType>> listener) override {
     listener->OnFinish(CheckAsyncSupport());
   }
 

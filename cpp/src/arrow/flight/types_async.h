@@ -47,9 +47,12 @@ class ARROW_FLIGHT_EXPORT AsyncListenerBase {
   /// the call has finished.
   void TryCancel();
 
+ protected:
+  /// \brief Request another message from the transport.
+  Status RequestNextImpl();
+
  private:
   friend class arrow::flight::internal::ClientTransport;
-  friend class AsyncFlightStreamListener;
 
   /// Guards rpc_state_. It may be held while calling into the AsyncRpc;
   /// transports never take it (via SetAsyncRpc/ReleaseAsyncRpc) while
@@ -84,29 +87,18 @@ class ARROW_FLIGHT_EXPORT AsyncListener : public AsyncListenerBase {
   virtual void OnFinish(Status status) = 0;
 };
 
-/// \brief Callbacks for an async DoGet, paced by the application.
+/// \brief A listener whose messages are requested one at a time.
 ///
 /// Nothing is read until RequestNext(). Each accepted request is answered by
-/// exactly one OnNext() (a record batch, a metadata-only chunk with
-/// data == nullptr, or both) or by OnFinish(). The end of the stream is
-/// OnFinish(Status::OK()), not an empty chunk. OnSchema() reports the schema
-/// once, from inside the read that reaches it, before any batch and before a
-/// schema-only stream finishes; the request stays pending. The schema
-/// message's own app_metadata, if any, is the next metadata-only chunk.
-/// Dictionary messages are read along with the batch that needs them: one
-/// without app_metadata never answers a request.
-///
-/// Read-ahead: one FlightData message is read at a time, but one request may
-/// read several (the schema, dictionaries), dictionaries are held until their
-/// batch arrives, and gRPC buffers incoming bytes up to its flow-control
-/// window whether or not a read is requested.
+/// exactly one OnNext() or by OnFinish(). The end of the stream is
+/// OnFinish(Status::OK()), not an empty message.
 ///
 /// Callbacks run on gRPC threads, one at a time and never nested, and may run
-/// before DoGetAsync() or RequestNext() returns. They must return promptly,
-/// must not wait for another callback of this listener, and must not throw.
-/// RequestNext() and TryCancel() may be called from any thread once
-/// DoGetAsync() has returned or a callback has run, including from inside a
-/// callback. The transport keeps the listener alive until OnFinish() has
+/// before the call's entry point or RequestNext() returns. They must return
+/// promptly, must not wait for another callback of this listener, and must not
+/// throw. RequestNext() and TryCancel() may be called from any thread once the
+/// call's entry point has returned or a callback has run, including from inside
+/// a callback. The transport keeps the listener alive until OnFinish() has
 /// returned; a thread calling RequestNext() or TryCancel() must hold its own
 /// reference.
 ///
@@ -114,20 +106,40 @@ class ARROW_FLIGHT_EXPORT AsyncListener : public AsyncListenerBase {
 /// server error. After TryCancel() it is Cancelled, with a FlightStatusDetail
 /// of FlightStatusCode::Cancelled. Once FlightCallOptions::timeout passes, even
 /// with no read requested, it is IOError with a FlightStatusDetail of
-/// FlightStatusCode::TimedOut. Either way, chunks not yet delivered are
+/// FlightStatusCode::TimedOut. Either way, messages not yet delivered are
 /// dropped. A stream that is neither read to the end nor cancelled stays open:
 /// call TryCancel() to abandon it.
-class ARROW_FLIGHT_EXPORT AsyncFlightStreamListener
-    : public AsyncListener<FlightStreamChunk> {
+template <typename T>
+class AsyncStreamListener : public AsyncListener<T> {
  public:
-  /// \brief Called once with the stream's schema. Does nothing by default.
-  virtual void OnSchema(std::shared_ptr<Schema> schema) {}
-  /// \brief Request the next chunk.
+  /// \brief Request the next message.
   ///
   /// Returns Invalid, leaving any pending request untouched, if a request is
   /// already pending, once the stream has ended or was cancelled, or when no
-  /// call is in progress. May be called before OnSchema().
-  Status RequestNext();
+  /// call is in progress.
+  Status RequestNext() { return this->RequestNextImpl(); }
+};
+
+/// \brief Callbacks for an async DoGet, paced as described for
+/// AsyncStreamListener.
+///
+/// Each accepted request is answered by exactly one OnNext() (a record batch, a
+/// metadata-only chunk with data == nullptr, or both) or by OnFinish().
+/// OnSchema() reports the schema once, from inside the read that reaches it,
+/// before any batch and before a schema-only stream finishes; the request stays
+/// pending. The schema message's own app_metadata, if any, is the next
+/// metadata-only chunk. Dictionary messages are read along with the batch that
+/// needs them: one without app_metadata never answers a request.
+///
+/// Read-ahead: one FlightData message is read at a time, but one request may
+/// read several (the schema, dictionaries), dictionaries are held until their
+/// batch arrives, and gRPC buffers incoming bytes up to its flow-control
+/// window whether or not a read is requested.
+class ARROW_FLIGHT_EXPORT AsyncFlightStreamListener
+    : public AsyncStreamListener<FlightStreamChunk> {
+ public:
+  /// \brief Called once with the stream's schema. Does nothing by default.
+  virtual void OnSchema(std::shared_ptr<Schema> schema) {}
 };
 
 /// @}

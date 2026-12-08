@@ -590,6 +590,15 @@ arrow::Result<std::unique_ptr<ResultStream>> FlightClient::DoAction(
   return results;
 }
 
+void FlightClient::DoActionAsync(const FlightCallOptions& options, const Action& action,
+                                 std::shared_ptr<AsyncStreamListener<Result>> listener) {
+  if (auto status = CheckOpen(); !status.ok()) {
+    listener->OnFinish(std::move(status));
+    return;
+  }
+  transport_->DoActionAsync(options, action, std::move(listener));
+}
+
 arrow::Result<CancelFlightInfoResult> FlightClient::CancelFlightInfo(
     const FlightCallOptions& options, const CancelFlightInfoRequest& request) {
   ARROW_ASSIGN_OR_RAISE(auto body, request.SerializeToBuffer());
@@ -620,6 +629,16 @@ arrow::Result<std::vector<ActionType>> FlightClient::ListActions(
   RETURN_NOT_OK(CheckOpen());
   RETURN_NOT_OK(transport_->ListActions(options, &actions));
   return actions;
+}
+
+void FlightClient::ListActionsAsync(
+    const FlightCallOptions& options,
+    std::shared_ptr<AsyncStreamListener<ActionType>> listener) {
+  if (auto status = CheckOpen(); !status.ok()) {
+    listener->OnFinish(std::move(status));
+    return;
+  }
+  transport_->ListActionsAsync(options, std::move(listener));
 }
 
 arrow::Result<std::unique_ptr<FlightInfo>> FlightClient::GetFlightInfo(
@@ -708,6 +727,16 @@ arrow::Result<std::unique_ptr<FlightListing>> FlightClient::ListFlights(
   RETURN_NOT_OK(CheckOpen());
   RETURN_NOT_OK(transport_->ListFlights(options, criteria, &listing));
   return listing;
+}
+
+void FlightClient::ListFlightsAsync(
+    const FlightCallOptions& options, const Criteria& criteria,
+    std::shared_ptr<AsyncStreamListener<FlightInfo>> listener) {
+  if (auto status = CheckOpen(); !status.ok()) {
+    listener->OnFinish(std::move(status));
+    return;
+  }
+  transport_->ListFlightsAsync(options, criteria, std::move(listener));
 }
 
 void FlightClient::DoGetAsync(const FlightCallOptions& options, const Ticket& ticket,

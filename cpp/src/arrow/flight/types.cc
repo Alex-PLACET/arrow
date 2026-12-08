@@ -1217,7 +1217,7 @@ void AsyncListenerBase::TryCancel() {
   }
 }
 
-Status AsyncFlightStreamListener::RequestNext() {
+Status AsyncListenerBase::RequestNextImpl() {
   std::lock_guard<std::mutex> lock(rpc_mutex_);
   if (!rpc_state_) return Status::Invalid("No call in progress");
   return rpc_state_->RequestNext();

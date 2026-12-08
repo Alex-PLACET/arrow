@@ -26,6 +26,8 @@ struct Action;
 struct ActionType;
 template <typename T>
 class AsyncListener;
+template <typename T>
+class AsyncStreamListener;
 class AsyncListenerBase;
 class AsyncFlightStreamListener;
 class AsyncRpc;
