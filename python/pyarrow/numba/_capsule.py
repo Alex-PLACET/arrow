@@ -323,6 +323,34 @@ def take_array_into(obj: object, addr: int, dtype: pa.DataType) -> None:
     store_array(array, addr)
 
 
+def take_chunks_into(obj: pa.ChunkedArray | pa.Table, addr: int,
+                     dtype: pa.DataType) -> int:
+    """Move a column's ``ArrowArrayStream`` to *addr*; returns its chunk count.
+
+    One Python call per column: the compiled code pulls every chunk through
+    the stream's ``get_next``, where a call per chunk cost about 1 us each.
+    A ``Table`` is read as its first column. *dtype* is the column's type,
+    which the stream already carries; it is here to match
+    ``take_array_into``'s call.
+
+    Parameters
+    ----------
+    obj : pa.ChunkedArray | pa.Table
+        The column, or the Table whose first column is read.
+    addr : int
+        Address of the destination ``ArrowArrayStream``.
+    dtype : pa.DataType
+        Arrow type of the column.
+    """
+    if isinstance(obj, pa.Table):
+        obj = obj.column(0)
+    stream = take(ArrowArrayStream, obj.__arrow_c_stream__(),
+                  b"arrow_array_stream")
+    ctypes.memmove(addr, ctypes.addressof(stream),
+                   ctypes.sizeof(ArrowArrayStream))
+    return obj.num_chunks
+
+
 _DTYPE_CACHE: dict[tuple[type, Hashable], pa.DataType] = {}
 _DTYPE_CACHE_LIMIT = 256
 _PROTOCOLS: dict[type, str | None] = {}
