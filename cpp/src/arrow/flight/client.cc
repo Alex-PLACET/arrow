@@ -1009,6 +1009,24 @@ arrow::Result<FlightClient::DoExchangeResult> FlightClient::DoExchange(
   return result;
 }
 
+void FlightClient::DoExchangeAsync(
+    const FlightCallOptions& options, const FlightDescriptor& descriptor,
+    std::shared_ptr<AsyncFlightExchangeListener> listener) {
+  if (auto status = CheckOpen(); !status.ok()) {
+    listener->OnFinish(std::move(status));
+    return;
+  }
+  auto writer = std::make_shared<ClientAsyncMessageWriter>(
+      listener, descriptor, options.write_options, write_size_limit_bytes_, true);
+  if (auto status = writer->Prepare(); !status.ok()) {
+    listener->OnFinish(std::move(status));
+    return;
+  }
+  listener->writer_ = writer;
+  transport_->DoExchangeAsync(options, listener);
+  writer->Start();
+}
+
 ::arrow::Result<SetSessionOptionsResult> FlightClient::SetSessionOptions(
     const FlightCallOptions& options, const SetSessionOptionsRequest& request) {
   RETURN_NOT_OK(CheckOpen());

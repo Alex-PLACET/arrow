@@ -31,6 +31,7 @@ class AsyncStreamListener;
 class AsyncListenerBase;
 class AsyncFlightStreamListener;
 class AsyncFlightPutListener;
+class AsyncFlightExchangeListener;
 class AsyncFlightMessageWriter;
 class AsyncRpc;
 struct BasicAuth;

@@ -310,6 +310,11 @@ class ARROW_FLIGHT_EXPORT AsyncClientTest : public FlightTest {
   void TestDoPut();
   void TestDoPutMetadata();
   void TestDoPutError();
+  void TestDoExchangeEcho();
+  void TestDoExchangeNoData();
+  void TestDoExchangeGet();
+  void TestDoExchangeError();
+  void TestDoExchangeDeadline();
   void TestListenerLifetime();
   void TestDoGet();
   void TestDoGetErrors();
@@ -346,6 +351,11 @@ class ARROW_FLIGHT_EXPORT AsyncClientTest : public FlightTest {
   TEST_F(FIXTURE, TestDoPut) { TestDoPut(); }                                   \
   TEST_F(FIXTURE, TestDoPutMetadata) { TestDoPutMetadata(); }                   \
   TEST_F(FIXTURE, TestDoPutError) { TestDoPutError(); }                         \
+  TEST_F(FIXTURE, TestDoExchangeEcho) { TestDoExchangeEcho(); }                 \
+  TEST_F(FIXTURE, TestDoExchangeNoData) { TestDoExchangeNoData(); }             \
+  TEST_F(FIXTURE, TestDoExchangeGet) { TestDoExchangeGet(); }                   \
+  TEST_F(FIXTURE, TestDoExchangeError) { TestDoExchangeError(); }               \
+  TEST_F(FIXTURE, TestDoExchangeDeadline) { TestDoExchangeDeadline(); }         \
   TEST_F(FIXTURE, DISABLED_TestListenerLifetime) { TestListenerLifetime(); }    \
   TEST_F(FIXTURE, TestDoGet) { TestDoGet(); }                                   \
   TEST_F(FIXTURE, TestDoGetErrors) { TestDoGetErrors(); }                       \

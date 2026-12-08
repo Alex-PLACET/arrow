@@ -224,6 +224,9 @@ class ARROW_FLIGHT_EXPORT ClientTransport {
                           std::shared_ptr<AsyncFlightPutListener> listener);
   virtual Status DoExchange(const FlightCallOptions& options,
                             std::unique_ptr<ClientDataStream>* stream);
+  /// Start an asynchronous exchange.
+  virtual void DoExchangeAsync(const FlightCallOptions& options,
+                               std::shared_ptr<AsyncFlightExchangeListener> listener);
 
   bool supports_async() const { return CheckAsyncSupport().ok(); }
   virtual Status CheckAsyncSupport() const {

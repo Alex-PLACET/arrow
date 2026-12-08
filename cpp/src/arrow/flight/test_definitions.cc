@@ -1823,7 +1823,8 @@ void ErrorHandlingTest::TestDoExchange() {
 // Test async clients
 
 namespace {
-class DoGetListener : public AsyncFlightStreamListener {
+template <typename Base>
+class ChunkListener : public Base {
  public:
   void OnSchema(std::shared_ptr<Schema> s) override {
     CallbackScope scope(this);
@@ -1853,14 +1854,16 @@ class DoGetListener : public AsyncFlightStreamListener {
  private:
   /// Fails the test if callbacks overlap or nest.
   struct CallbackScope {
-    explicit CallbackScope(DoGetListener* l) : listener(l) {
+    explicit CallbackScope(ChunkListener* l) : listener(l) {
       EXPECT_FALSE(listener->in_callback_.exchange(true));
     }
     ~CallbackScope() { listener->in_callback_ = false; }
-    DoGetListener* listener;
+    ChunkListener* listener;
   };
   std::atomic<bool> in_callback_{false};
 };
+using DoGetListener = ChunkListener<AsyncFlightStreamListener>;
+using ExchangeListener = ChunkListener<AsyncFlightExchangeListener>;
 
 void AssertFlightCode(FlightStatusCode code, const Status& status) {
   auto detail = FlightStatusDetail::UnwrapStatus(status);
@@ -2145,6 +2148,80 @@ void AsyncClientTest::TestDoPutError() {
   ASSERT_FINISHES_AND_RAISES(NotImplemented, listener->finished);
   ASSERT_THAT(listener->finished.status().ToString(),
               ::testing::HasSubstr("Expected error"));
+}
+
+void AsyncClientTest::TestDoExchangeEcho() {
+  RecordBatchVector batches;
+  ASSERT_OK(ExampleIntBatches(&batches));
+  auto listener = std::make_shared<ExchangeListener>();
+  client_->DoExchangeAsync(FlightDescriptor::Command("echo"), listener);
+  ASSERT_OK(listener->RequestNext());
+  auto writer = listener->writer();
+  ASSERT_FINISHES_OK(writer->BeginAsync(ExampleIntSchema()));
+  for (size_t i = 0; i < batches.size(); ++i) {
+    ASSERT_FINISHES_OK(writer->WriteWithMetadataAsync(
+        *batches[i], Buffer::FromString(std::to_string(i))));
+  }
+  ASSERT_FINISHES_OK(writer->CloseAsync());
+  ASSERT_FINISHES_OK(listener->finished);
+  ASSERT_FINISHES_OK_AND_ASSIGN(auto schema, listener->schema);
+  AssertSchemaEqual(*ExampleIntSchema(), *schema);
+  ASSERT_EQ(batches.size(), listener->chunks.size());
+  for (size_t i = 0; i < batches.size(); ++i) {
+    ASSERT_TRUE(batches[i]->Equals(*listener->chunks[i].data));
+    ASSERT_EQ(std::to_string(i), listener->chunks[i].app_metadata->ToString());
+  }
+}
+
+void AsyncClientTest::TestDoExchangeNoData() {
+  auto listener = std::make_shared<ExchangeListener>();
+  client_->DoExchangeAsync(FlightDescriptor::Command("counter"), listener);
+  ASSERT_OK(listener->RequestNext());
+  ASSERT_FINISHES_OK(listener->writer()->CloseAsync());
+  ASSERT_FINISHES_OK(listener->finished);
+  ASSERT_FALSE(listener->schema.is_finished());
+  ASSERT_EQ(1, listener->chunks.size());
+  ASSERT_EQ(nullptr, listener->chunks[0].data);
+  ASSERT_EQ("0", listener->chunks[0].app_metadata->ToString());
+}
+
+void AsyncClientTest::TestDoExchangeGet() {
+  RecordBatchVector batches;
+  ASSERT_OK(ExampleIntBatches(&batches));
+  auto listener = std::make_shared<ExchangeListener>();
+  client_->DoExchangeAsync(FlightDescriptor::Command("get"), listener);
+  ASSERT_OK(listener->RequestNext());
+  ASSERT_FINISHES_OK(listener->writer()->CloseAsync());
+  ASSERT_FINISHES_OK(listener->finished);
+  ASSERT_EQ(batches.size(), listener->chunks.size());
+  for (size_t i = 0; i < batches.size(); ++i) {
+    ASSERT_TRUE(batches[i]->Equals(*listener->chunks[i].data));
+  }
+}
+
+void AsyncClientTest::TestDoExchangeError() {
+  auto listener = std::make_shared<ExchangeListener>();
+  client_->DoExchangeAsync(FlightDescriptor::Command("error"), listener);
+  ASSERT_OK(listener->RequestNext());
+  listener->writer()->CloseAsync().Wait();
+  ASSERT_FINISHES_AND_RAISES(NotImplemented, listener->finished);
+  ASSERT_THAT(listener->finished.status().ToString(),
+              ::testing::HasSubstr("Expected error"));
+}
+
+void AsyncClientTest::TestDoExchangeDeadline() {
+  FlightCallOptions options;
+  options.timeout = TimeoutDuration{0.2};
+  auto listener = std::make_shared<ExchangeListener>();
+  listener->auto_request = false;
+  client_->DoExchangeAsync(options, FlightDescriptor::Command("echo"), listener);
+
+  // Nothing is requested and nothing is written: the deadline ends the call,
+  // which also needs the write side's hold released.
+  ASSERT_TRUE(listener->finished.Wait(10));
+  const Status status = listener->finished.status();
+  ASSERT_RAISES(IOError, status);
+  ASSERT_NO_FATAL_FAILURE(AssertFlightCode(FlightStatusCode::TimedOut, status));
 }
 
 void AsyncClientTest::TestListenerLifetime() {
