@@ -66,6 +66,7 @@
 #include "arrow/flight/visibility.h"
 #include "arrow/ipc/options.h"
 #include "arrow/type_fwd.h"
+#include "arrow/util/future.h"
 
 namespace arrow {
 namespace ipc {
@@ -218,6 +219,9 @@ class ARROW_FLIGHT_EXPORT ClientTransport {
                        std::unique_ptr<ClientDataStream>* stream);
   virtual Status DoPut(const FlightCallOptions& options,
                        std::unique_ptr<ClientDataStream>* stream);
+  /// Start an asynchronous upload.
+  virtual void DoPutAsync(const FlightCallOptions& options,
+                          std::shared_ptr<AsyncFlightPutListener> listener);
   virtual Status DoExchange(const FlightCallOptions& options,
                             std::unique_ptr<ClientDataStream>* stream);
 
@@ -230,6 +234,10 @@ class ARROW_FLIGHT_EXPORT ClientTransport {
   static void SetAsyncRpc(AsyncListenerBase* listener, std::unique_ptr<AsyncRpc>&& rpc);
   static AsyncRpc* GetAsyncRpc(AsyncListenerBase* listener);
   static std::unique_ptr<AsyncRpc> ReleaseAsyncRpc(AsyncListenerBase* listener);
+  /// Write a payload while the listener's RPC is in flight.
+  static Future<> WritePayloadAsync(AsyncListenerBase* listener, FlightPayload payload);
+  /// Finish writing while the listener's RPC is in flight.
+  static Future<> WritesDoneAsync(AsyncListenerBase* listener);
 };
 
 /// A registry of transport implementations.
@@ -284,13 +292,14 @@ class ARROW_FLIGHT_EXPORT AsyncRpc {
   /// \brief Ask for the next streamed message. Only needed for DoGet.
   virtual void RequestNext() {}
 
-  /// Only needed for DoPut/DoExchange
-  virtual void Begin(const FlightDescriptor& descriptor, std::shared_ptr<Schema> schema) {
+  /// \brief Write a payload to the RPC.
+  virtual Future<> WritePayloadAsync(FlightPayload payload) {
+    return Status::NotImplemented("Async writes for this RPC");
   }
-  /// Only needed for DoPut/DoExchange
-  virtual void Write(arrow::flight::FlightStreamChunk chunk) {}
-  /// Only needed for DoPut/DoExchange
-  virtual void DoneWriting() {}
+  /// \brief Finish writing to the RPC.
+  virtual Future<> WritesDoneAsync() {
+    return Status::NotImplemented("Async writes for this RPC");
+  }
 };
 
 //------------------------------------------------------------

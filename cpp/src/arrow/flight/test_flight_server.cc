@@ -159,6 +159,19 @@ Status TestFlightServer::DoGet(const ServerCallContext& context, const Ticket& r
 Status TestFlightServer::DoPut(const ServerCallContext&,
                                std::unique_ptr<FlightMessageReader> reader,
                                std::unique_ptr<FlightMetadataWriter> writer) {
+  if (reader->descriptor().type == FlightDescriptor::DescriptorType::CMD) {
+    if (reader->descriptor().cmd == "error") {
+      return Status::NotImplemented("Expected error");
+    }
+    if (reader->descriptor().cmd == "metadata") {
+      while (true) {
+        ARROW_ASSIGN_OR_RAISE(auto chunk, reader->Next());
+        if (!chunk.data && !chunk.app_metadata) break;
+        if (chunk.app_metadata) RETURN_NOT_OK(writer->WriteMetadata(*chunk.app_metadata));
+      }
+      return Status::OK();
+    }
+  }
   return reader->ToRecordBatches().status();
 }
 

@@ -1862,6 +1862,16 @@ class CollectingListener : public AsyncStreamListener<T> {
   std::vector<T> items;
   Future<> finished = Future<>::Make();
 };
+
+class PutListener : public AsyncFlightPutListener {
+ public:
+  void OnNext(std::shared_ptr<Buffer> value) override {
+    metadata.push_back(std::move(value));
+  }
+  void OnFinish(Status status) override { finished.MarkFinished(std::move(status)); }
+  std::vector<std::shared_ptr<Buffer>> metadata;
+  Future<> finished = Future<>::Make();
+};
 }  // namespace
 
 void AsyncClientTest::SetUpTest() {
@@ -2019,6 +2029,58 @@ void AsyncClientTest::TestStreamPacing() {
   listener->TryCancel();
   ASSERT_FINISHES_AND_RAISES(Cancelled, listener->finished);
   ASSERT_TRUE(listener->items.empty());
+}
+
+void AsyncClientTest::TestDoPut() {
+  RecordBatchVector batches;
+  ASSERT_OK(ExampleIntBatches(&batches));
+  auto listener = std::make_shared<PutListener>();
+  client_->DoPutAsync(FlightDescriptor::Path({"ints"}), listener);
+  auto writer = listener->writer();
+  auto before = writer->WriteRecordBatchAsync(*batches[0]);
+  ASSERT_FINISHES_AND_RAISES(Invalid, before);
+  ASSERT_THAT(before.status().ToString(), ::testing::HasSubstr("not started"));
+  ASSERT_FINISHES_OK(writer->BeginAsync(ExampleIntSchema()));
+  auto first = writer->WriteRecordBatchAsync(*batches[0]);
+  auto second = writer->WriteRecordBatchAsync(*batches[1]);
+  ASSERT_FINISHES_AND_RAISES(Invalid, second);
+  ASSERT_THAT(second.status().ToString(), ::testing::HasSubstr("already in flight"));
+  ASSERT_FINISHES_OK(first);
+  for (size_t i = 1; i < batches.size(); ++i) {
+    ASSERT_FINISHES_OK(writer->WriteRecordBatchAsync(*batches[i]));
+  }
+  ASSERT_FINISHES_OK(writer->CloseAsync());
+  ASSERT_FINISHES_OK(listener->finished);
+}
+
+void AsyncClientTest::TestDoPutMetadata() {
+  RecordBatchVector batches;
+  ASSERT_OK(ExampleIntBatches(&batches));
+  auto listener = std::make_shared<PutListener>();
+  client_->DoPutAsync(FlightDescriptor::Command("metadata"), listener);
+  auto writer = listener->writer();
+  ASSERT_FINISHES_OK(writer->BeginAsync(ExampleIntSchema()));
+  for (size_t i = 0; i < batches.size(); ++i) {
+    ASSERT_FINISHES_OK(writer->WriteWithMetadataAsync(
+        *batches[i], Buffer::FromString(std::to_string(i))));
+  }
+  ASSERT_FINISHES_OK(writer->CloseAsync());
+  ASSERT_FINISHES_OK(listener->finished);
+  ASSERT_EQ(batches.size(), listener->metadata.size());
+  for (size_t i = 0; i < batches.size(); ++i) {
+    ASSERT_EQ(std::to_string(i), listener->metadata[i]->ToString());
+  }
+}
+
+void AsyncClientTest::TestDoPutError() {
+  auto listener = std::make_shared<PutListener>();
+  client_->DoPutAsync(FlightDescriptor::Command("error"), listener);
+  auto writer = listener->writer();
+  writer->BeginAsync(ExampleIntSchema()).Wait();
+  writer->CloseAsync().Wait();
+  ASSERT_FINISHES_AND_RAISES(NotImplemented, listener->finished);
+  ASSERT_THAT(listener->finished.status().ToString(),
+              ::testing::HasSubstr("Expected error"));
 }
 
 void AsyncClientTest::TestListenerLifetime() {

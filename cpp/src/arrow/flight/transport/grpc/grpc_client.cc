@@ -1067,6 +1067,162 @@ class StreamingAsyncCall : public ::grpc::ClientReadReactor<Response>,
   FinishedFlag finished;
 };
 
+template <typename Response>
+class BidiAsyncCallBase : public ::grpc::ClientBidiReactor<pb::FlightData, Response>,
+                          public internal::AsyncRpc {
+ public:
+  explicit BidiAsyncCallBase(const FlightCallOptions& options) : rpc(options) {}
+  ClientRpc rpc;
+
+  void StartWriteSide() {
+    this->AddHold();
+    std::lock_guard<std::mutex> lock(write_mu_);
+    write_hold_ = true;
+  }
+
+  Future<> WritePayloadAsync(FlightPayload payload) override {
+    RETURN_NOT_OK(payload.Validate());
+    Future<> future;
+    {
+      std::lock_guard<std::mutex> lock(write_mu_);
+      if (!write_hold_) return WriteError();
+      if (write_in_flight_ || writes_done_in_flight_) return ConcurrentWrite();
+      write_in_flight_ = true;
+      write_payload_ = std::move(payload);
+      future = pending_write_ = Future<>::Make();
+    }
+    this->StartWrite(reinterpret_cast<const pb::FlightData*>(&write_payload_));
+    return future;
+  }
+
+  Future<> WritesDoneAsync() override {
+    Future<> future;
+    {
+      std::lock_guard<std::mutex> lock(write_mu_);
+      if (!write_hold_) return WriteError();
+      if (write_in_flight_ || writes_done_in_flight_) return ConcurrentWrite();
+      writes_done_in_flight_ = true;
+      future = pending_writes_done_ = Future<>::Make();
+    }
+    this->StartWritesDone();
+    return future;
+  }
+
+  void OnWriteDone(bool ok) override {
+    bool release = false;
+    Future<> future;
+    {
+      std::lock_guard<std::mutex> lock(write_mu_);
+      write_in_flight_ = false;
+      future = std::move(pending_write_);
+      if (!ok || read_side_done_) release = ReleaseWriteHoldLocked();
+    }
+    if (release) this->RemoveHold();
+    future.MarkFinished(ok ? Status::OK() : WriteError());
+  }
+
+  void OnWritesDoneDone(bool ok) override {
+    bool release;
+    Future<> future;
+    {
+      std::lock_guard<std::mutex> lock(write_mu_);
+      writes_done_in_flight_ = false;
+      future = std::move(pending_writes_done_);
+      release = ReleaseWriteHoldLocked();
+    }
+    if (release) this->RemoveHold();
+    future.MarkFinished(ok ? Status::OK() : WriteError());
+  }
+
+  void OnReadSideDone() {
+    bool release = false;
+    {
+      std::lock_guard<std::mutex> lock(write_mu_);
+      read_side_done_ = true;
+      if (!write_in_flight_ && !writes_done_in_flight_)
+        release = ReleaseWriteHoldLocked();
+    }
+    if (release) this->RemoveHold();
+  }
+
+  void CancelWrites() {
+    bool release = false;
+    {
+      std::lock_guard<std::mutex> lock(write_mu_);
+      if (!write_in_flight_ && !writes_done_in_flight_)
+        release = ReleaseWriteHoldLocked();
+    }
+    if (release) this->RemoveHold();
+  }
+
+ private:
+  static Status WriteError() {
+    return Status::IOError("Could not write record batch to stream (server disconnect?)");
+  }
+  static Status ConcurrentWrite() {
+    return Status::Invalid(
+        "a write is already in flight: await the previous write's future");
+  }
+  bool ReleaseWriteHoldLocked() {
+    if (!write_hold_) return false;
+    write_hold_ = false;
+    return true;
+  }
+
+  std::mutex write_mu_;
+  bool write_hold_ = false;
+  bool write_in_flight_ = false;
+  bool writes_done_in_flight_ = false;
+  bool read_side_done_ = false;
+  FlightPayload write_payload_;
+  Future<> pending_write_;
+  Future<> pending_writes_done_;
+};
+
+class DoPutAsyncCall final : public BidiAsyncCallBase<pb::PutResult> {
+ public:
+  DoPutAsyncCall(const FlightCallOptions& options,
+                 std::shared_ptr<AsyncFlightPutListener> listener,
+                 std::shared_ptr<GrpcGarbageBin> garbage_bin)
+      : BidiAsyncCallBase(options),
+        listener_(std::move(listener)),
+        garbage_bin_(std::move(garbage_bin)) {}
+
+  void Start() {
+    AddHold();
+    StartWriteSide();
+    StartRead(&put_result_);
+    StartCall();
+  }
+  void OnReadDone(bool ok) override {
+    if (ok) {
+      listener_->OnNext(
+          Buffer::FromString(std::move(*put_result_.mutable_app_metadata())));
+      StartRead(&put_result_);
+    } else {
+      OnReadSideDone();
+      RemoveHold();
+    }
+  }
+  void TryCancel() override {
+    rpc.context.TryCancel();
+    CancelWrites();
+  }
+  void OnDone(const ::grpc::Status& status) override {
+    auto final = FromGrpcStatus(status, &rpc.context);
+    auto listener = std::move(listener_);
+    listener->OnFinish(std::move(final));
+    finished.Finish();
+    garbage_bin_->Dispose(internal::ClientTransport::ReleaseAsyncRpc(listener.get()));
+  }
+
+ private:
+  std::shared_ptr<AsyncFlightPutListener> listener_;
+  std::shared_ptr<GrpcGarbageBin> garbage_bin_;
+  pb::PutResult put_result_;
+  FinishedFlag finished;
+};
+
 #  ifndef _WIN32
 #    pragma GCC diagnostic pop
 #  endif
@@ -1526,6 +1682,16 @@ class GrpcClientImpl : public internal::ClientTransport {
     raw->Start();
   }
 
+  void DoPutAsync(const FlightCallOptions& options,
+                  std::shared_ptr<AsyncFlightPutListener> listener) override {
+    auto call = std::make_unique<DoPutAsyncCall>(options, listener, garbage_bin_);
+    LISTENER_NOT_OK(listener, call->rpc.SetToken(auth_handler_.get()));
+    stub_->experimental_async()->DoPut(&call->rpc.context, call.get());
+    auto* raw = call.get();
+    ClientTransport::SetAsyncRpc(listener.get(), std::move(call));
+    raw->Start();
+  }
+
   void DoGetAsync(const FlightCallOptions& options, const Ticket& ticket,
                   std::shared_ptr<AsyncFlightStreamListener> listener) override {
     auto call = std::make_unique<DoGetAsyncCall>(options, listener, garbage_bin_);
@@ -1572,6 +1738,11 @@ class GrpcClientImpl : public internal::ClientTransport {
   void ListActionsAsync(
       const FlightCallOptions& options,
       std::shared_ptr<AsyncStreamListener<ActionType>> listener) override {
+    listener->OnFinish(CheckAsyncSupport());
+  }
+
+  void DoPutAsync(const FlightCallOptions& options,
+                  std::shared_ptr<AsyncFlightPutListener> listener) override {
     listener->OnFinish(CheckAsyncSupport());
   }
 

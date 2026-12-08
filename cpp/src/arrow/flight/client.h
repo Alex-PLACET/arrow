@@ -442,6 +442,16 @@ class ARROW_FLIGHT_EXPORT FlightClient {
     return DoPut({}, descriptor, schema);
   }
 
+  /// \brief Upload asynchronously; the listener provides the writer and receives
+  /// metadata.
+  void DoPutAsync(const FlightCallOptions& options, const FlightDescriptor& descriptor,
+                  std::shared_ptr<AsyncFlightPutListener> listener);
+  /// \brief Upload asynchronously with default options.
+  void DoPutAsync(const FlightDescriptor& descriptor,
+                  std::shared_ptr<AsyncFlightPutListener> listener) {
+    DoPutAsync({}, descriptor, std::move(listener));
+  }
+
   struct DoExchangeResult {
     std::unique_ptr<FlightStreamWriter> writer;
     std::unique_ptr<FlightStreamReader> reader;

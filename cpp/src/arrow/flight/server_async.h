@@ -27,6 +27,7 @@
 #include "arrow/flight/flight_data_decoder.h"
 #include "arrow/flight/server.h"
 #include "arrow/flight/types.h"
+#include "arrow/flight/types_async.h"
 #include "arrow/util/future.h"
 #include "arrow/util/macros.h"
 
@@ -117,46 +118,6 @@ class ARROW_FLIGHT_EXPORT AsyncFlightMessageReader {
   /// \return A future completed with the next chunk, both of its members are
   /// null at the end of the exchange. A non-OK status fails the RPC.
   virtual arrow::Future<FlightStreamChunk> NextAsync() = 0;
-};
-
-/// \brief The writer of one DoExchange: the messages the server sends back.
-///
-/// Runs on the thread that calls it, await each returned future before
-/// writing again. The writer must not be used after the future returned by
-/// DoExchangeAsync completes.
-class ARROW_FLIGHT_EXPORT AsyncFlightMessageWriter {
- public:
-  virtual ~AsyncFlightMessageWriter();
-
-  /// \brief Start the writer with the schema of the messages it will write.
-  /// Must be called before any record batch is written.
-  /// \param schema The schema of the messages to be written.
-  /// \return A future that completes once the writer is ready to accept messages.
-  virtual arrow::Future<> BeginAsync(std::shared_ptr<Schema> schema) = 0;
-
-  /// \brief Write one record batch.
-  /// \param batch The record batch to write.
-  /// \return A future that completes once the batch has been written.
-  virtual arrow::Future<> WriteRecordBatchAsync(const RecordBatch& batch) = 0;
-
-  /// \brief Write one application-metadata-only message.
-  /// \param app_metadata The application metadata to write.
-  /// \return A future that completes once the metadata has been written.
-  virtual arrow::Future<> WriteMetadataAsync(std::shared_ptr<Buffer> app_metadata) = 0;
-
-  /// \brief Write one record batch with application metadata attached.
-  /// \param batch The record batch to write.
-  /// \param app_metadata The application metadata to attach.
-  /// \return A future that completes once the batch and metadata have been written.
-  virtual arrow::Future<> WriteWithMetadataAsync(
-      const RecordBatch& batch, std::shared_ptr<Buffer> app_metadata) = 0;
-
-  /// \brief Finish the write side: end the IPC stream.
-  ///
-  /// Call once, after the last message, then await it before completing
-  /// DoExchangeAsync's future.
-  /// \return A future that completes once the write side has been closed.
-  virtual arrow::Future<> CloseAsync() = 0;
 };
 
 /// \brief a Flight server served by the async generic gRPC
