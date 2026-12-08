@@ -30,6 +30,8 @@ template <typename T>
 class AsyncStreamListener;
 class AsyncListenerBase;
 class AsyncFlightStreamListener;
+class AsyncFlightPutListener;
+class AsyncFlightMessageWriter;
 class AsyncRpc;
 struct BasicAuth;
 class ClientAuthHandler;
