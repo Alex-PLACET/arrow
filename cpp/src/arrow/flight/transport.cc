@@ -139,6 +139,11 @@ Status ClientTransport::DoExchange(const FlightCallOptions& options,
                                    std::unique_ptr<ClientDataStream>* stream) {
   return Status::NotImplemented("DoExchange for this transport");
 }
+void ClientTransport::DoExchangeAsync(
+    const FlightCallOptions& options,
+    std::shared_ptr<AsyncFlightExchangeListener> listener) {
+  listener->OnFinish(Status::NotImplemented("Async DoExchange for this transport"));
+}
 void ClientTransport::SetAsyncRpc(AsyncListenerBase* listener,
                                   std::unique_ptr<AsyncRpc>&& rpc) {
   std::lock_guard<std::mutex> lock(listener->rpc_mutex_);
