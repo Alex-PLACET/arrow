@@ -89,9 +89,19 @@ Status ClientTransport::PollFlightInfo(const FlightCallOptions& options,
                                        std::unique_ptr<PollInfo>* info) {
   return Status::NotImplemented("PollFlightInfo for this transport");
 }
+void ClientTransport::PollFlightInfoAsync(
+    const FlightCallOptions& options, const FlightDescriptor& descriptor,
+    std::shared_ptr<AsyncListener<PollInfo>> listener) {
+  listener->OnFinish(Status::NotImplemented("Async PollFlightInfo for this transport"));
+}
 arrow::Result<std::unique_ptr<SchemaResult>> ClientTransport::GetSchema(
     const FlightCallOptions& options, const FlightDescriptor& descriptor) {
   return Status::NotImplemented("GetSchema for this transport");
+}
+void ClientTransport::GetSchemaAsync(
+    const FlightCallOptions& options, const FlightDescriptor& descriptor,
+    std::shared_ptr<AsyncListener<SchemaResult>> listener) {
+  listener->OnFinish(Status::NotImplemented("Async GetSchema for this transport"));
 }
 Status ClientTransport::ListFlights(const FlightCallOptions& options,
                                     const Criteria& criteria,
