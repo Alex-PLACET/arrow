@@ -66,9 +66,19 @@ Status ClientTransport::DoAction(const FlightCallOptions& options, const Action&
                                  std::unique_ptr<ResultStream>* results) {
   return Status::NotImplemented("DoAction for this transport");
 }
+void ClientTransport::DoActionAsync(
+    const FlightCallOptions& options, const Action& action,
+    std::shared_ptr<AsyncStreamListener<Result>> listener) {
+  listener->OnFinish(Status::NotImplemented("Async DoAction for this transport"));
+}
 Status ClientTransport::ListActions(const FlightCallOptions& options,
                                     std::vector<ActionType>* actions) {
   return Status::NotImplemented("ListActions for this transport");
+}
+void ClientTransport::ListActionsAsync(
+    const FlightCallOptions& options,
+    std::shared_ptr<AsyncStreamListener<ActionType>> listener) {
+  listener->OnFinish(Status::NotImplemented("Async ListActions for this transport"));
 }
 Status ClientTransport::GetFlightInfo(const FlightCallOptions& options,
                                       const FlightDescriptor& descriptor,
@@ -107,6 +117,11 @@ Status ClientTransport::ListFlights(const FlightCallOptions& options,
                                     const Criteria& criteria,
                                     std::unique_ptr<FlightListing>* listing) {
   return Status::NotImplemented("ListFlights for this transport");
+}
+void ClientTransport::ListFlightsAsync(
+    const FlightCallOptions& options, const Criteria& criteria,
+    std::shared_ptr<AsyncStreamListener<FlightInfo>> listener) {
+  listener->OnFinish(Status::NotImplemented("Async ListFlights for this transport"));
 }
 Status ClientTransport::DoGet(const FlightCallOptions& options, const Ticket& ticket,
                               std::unique_ptr<ClientDataStream>* stream) {

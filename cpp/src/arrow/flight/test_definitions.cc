@@ -1884,6 +1884,22 @@ void HammerControls(Listener* listener) {
   controls.join();
   ASSERT_TRUE(finished);
 }
+
+template <typename T>
+class CollectingListener : public AsyncStreamListener<T> {
+ public:
+  void OnNext(T item) override {
+    items.push_back(std::move(item));
+    ++count;
+    if (auto_request) ASSERT_OK(this->RequestNext());
+  }
+  void OnFinish(Status status) override { finished.MarkFinished(std::move(status)); }
+
+  bool auto_request = true;
+  std::atomic<int> count{0};
+  std::vector<T> items;
+  Future<> finished = Future<>::Make();
+};
 }  // namespace
 
 void AsyncClientTest::SetUpTest() {
@@ -1984,6 +2000,89 @@ void AsyncClientTest::TestGetSchema() {
   auto missing = client_->GetSchemaAsync(FlightDescriptor::Path({"missing"}));
   ASSERT_FINISHES_AND_RAISES(Invalid, missing);
   ASSERT_THAT(missing.status().ToString(), ::testing::HasSubstr("Flight not found"));
+}
+
+void AsyncClientTest::TestListFlights() {
+  auto listener = std::make_shared<CollectingListener<FlightInfo>>();
+  client_->ListFlightsAsync(Criteria{}, listener);
+  ASSERT_OK(listener->RequestNext());
+  ASSERT_FINISHES_OK(listener->finished);
+  const auto expected = ExampleFlightInfo();
+  ASSERT_EQ(expected.size(), listener->items.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    ASSERT_EQ(expected[i].descriptor(), listener->items[i].descriptor());
+  }
+
+  auto empty = std::make_shared<CollectingListener<FlightInfo>>();
+  client_->ListFlightsAsync(Criteria{"any"}, empty);
+  ASSERT_OK(empty->RequestNext());
+  ASSERT_FINISHES_OK(empty->finished);
+  ASSERT_TRUE(empty->items.empty());
+}
+
+void AsyncClientTest::TestDoAction() {
+  auto listener = std::make_shared<CollectingListener<Result>>();
+  client_->DoActionAsync(Action{"action1", Buffer::FromString("foo")}, listener);
+  ASSERT_OK(listener->RequestNext());
+  ASSERT_FINISHES_OK(listener->finished);
+  ASSERT_EQ(3, listener->items.size());
+  for (size_t i = 0; i < listener->items.size(); ++i) {
+    ASSERT_EQ("foo-part" + std::to_string(i), listener->items[i].body->ToString());
+  }
+  auto empty = std::make_shared<CollectingListener<Result>>();
+  client_->DoActionAsync(Action{"action2", nullptr}, empty);
+  ASSERT_OK(empty->RequestNext());
+  ASSERT_FINISHES_OK(empty->finished);
+  ASSERT_TRUE(empty->items.empty());
+  auto error = std::make_shared<CollectingListener<Result>>();
+  client_->DoActionAsync(Action{"nope", nullptr}, error);
+  ASSERT_OK(error->RequestNext());
+  ASSERT_FINISHES_AND_RAISES(NotImplemented, error->finished);
+}
+
+void AsyncClientTest::TestListActions() {
+  auto listener = std::make_shared<CollectingListener<ActionType>>();
+  client_->ListActionsAsync(listener);
+  ASSERT_OK(listener->RequestNext());
+  ASSERT_FINISHES_OK(listener->finished);
+  ASSERT_EQ(ExampleActionTypes(), listener->items);
+}
+
+void AsyncClientTest::TestStreamPacing() {
+  auto listener = std::make_shared<CollectingListener<Result>>();
+  listener->auto_request = false;
+  client_->DoActionAsync(Action{"action1", Buffer::FromString("foo")}, listener);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  ASSERT_EQ(0, listener->count.load());
+  listener->TryCancel();
+  ASSERT_FINISHES_AND_RAISES(Cancelled, listener->finished);
+  ASSERT_TRUE(listener->items.empty());
+}
+
+void AsyncClientTest::TestStreamDeadline() {
+  FlightCallOptions options;
+  options.timeout = TimeoutDuration{0.2};
+  auto listener = std::make_shared<CollectingListener<Result>>();
+  listener->auto_request = false;
+  client_->DoActionAsync(options, Action{"action1", Buffer::FromString("foo")}, listener);
+
+  // The deadline ends the call although nothing was requested.
+  ASSERT_TRUE(listener->finished.Wait(10));
+  const Status status = listener->finished.status();
+  ASSERT_RAISES(IOError, status);
+  ASSERT_NO_FATAL_FAILURE(AssertFlightCode(FlightStatusCode::TimedOut, status));
+  ASSERT_TRUE(listener->items.empty());
+}
+
+void AsyncClientTest::TestStreamControlRace() {
+  for (int i = 0; i < 100; i++) {
+    auto listener = std::make_shared<CollectingListener<Result>>();
+    listener->auto_request = false;
+    client_->DoActionAsync(Action{"action1", Buffer::FromString("foo")}, listener);
+    ASSERT_NO_FATAL_FAILURE(HammerControls(listener.get()));
+    const Status status = listener->finished.status();
+    ASSERT_TRUE(status.ok() || status.IsCancelled()) << status.ToString();
+  }
 }
 
 void AsyncClientTest::TestListenerLifetime() {
