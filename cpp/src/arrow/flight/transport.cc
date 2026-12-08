@@ -131,6 +131,10 @@ Status ClientTransport::DoPut(const FlightCallOptions& options,
                               std::unique_ptr<ClientDataStream>* stream) {
   return Status::NotImplemented("DoPut for this transport");
 }
+void ClientTransport::DoPutAsync(const FlightCallOptions& options,
+                                 std::shared_ptr<AsyncFlightPutListener> listener) {
+  listener->OnFinish(Status::NotImplemented("Async DoPut for this transport"));
+}
 Status ClientTransport::DoExchange(const FlightCallOptions& options,
                                    std::unique_ptr<ClientDataStream>* stream) {
   return Status::NotImplemented("DoExchange for this transport");
@@ -147,6 +151,23 @@ AsyncRpc* ClientTransport::GetAsyncRpc(AsyncListenerBase* listener) {
 std::unique_ptr<AsyncRpc> ClientTransport::ReleaseAsyncRpc(AsyncListenerBase* listener) {
   std::lock_guard<std::mutex> lock(listener->rpc_mutex_);
   return std::move(listener->rpc_state_);
+}
+Future<> ClientTransport::WritePayloadAsync(AsyncListenerBase* listener,
+                                            FlightPayload payload) {
+  std::lock_guard<std::mutex> lock(listener->rpc_mutex_);
+  if (!listener->rpc_state_) {
+    return Status::Invalid(
+        "The RPC is not in flight: it has finished or has not started");
+  }
+  return listener->rpc_state_->WritePayloadAsync(std::move(payload));
+}
+Future<> ClientTransport::WritesDoneAsync(AsyncListenerBase* listener) {
+  std::lock_guard<std::mutex> lock(listener->rpc_mutex_);
+  if (!listener->rpc_state_) {
+    return Status::Invalid(
+        "The RPC is not in flight: it has finished or has not started");
+  }
+  return listener->rpc_state_->WritesDoneAsync();
 }
 
 class TransportRegistry::Impl final {
