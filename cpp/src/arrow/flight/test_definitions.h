@@ -299,6 +299,8 @@ class ARROW_FLIGHT_EXPORT AsyncClientTest : public FlightTest {
   // Test methods
   void TestGetFlightInfo();
   void TestGetFlightInfoFuture();
+  void TestPollFlightInfo();
+  void TestGetSchema();
   void TestListenerLifetime();
   void TestAuthTokenError();
   void TestDoGet();
@@ -326,6 +328,8 @@ class ARROW_FLIGHT_EXPORT AsyncClientTest : public FlightTest {
   TEST_F(FIXTURE, TestGetFlightInfo) { TestGetFlightInfo(); }                   \
   TEST_F(FIXTURE, TestGetFlightInfoFuture) { TestGetFlightInfoFuture(); }       \
   TEST_F(FIXTURE, TestAuthTokenError) { TestAuthTokenError(); }                 \
+  TEST_F(FIXTURE, TestPollFlightInfo) { TestPollFlightInfo(); }                 \
+  TEST_F(FIXTURE, TestGetSchema) { TestGetSchema(); }                           \
   TEST_F(FIXTURE, DISABLED_TestListenerLifetime) { TestListenerLifetime(); }    \
   TEST_F(FIXTURE, TestDoGet) { TestDoGet(); }                                   \
   TEST_F(FIXTURE, TestDoGetErrors) { TestDoGetErrors(); }                       \

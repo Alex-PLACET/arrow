@@ -36,6 +36,10 @@ class ARROW_FLIGHT_EXPORT TestFlightServer : public FlightServerBase {
   Status GetFlightInfo(const ServerCallContext& context, const FlightDescriptor& request,
                        std::unique_ptr<FlightInfo>* out) override;
 
+  /// Poll the example flights.
+  Status PollFlightInfo(const ServerCallContext& context, const FlightDescriptor& request,
+                        std::unique_ptr<PollInfo>* out) override;
+
   Status DoGet(const ServerCallContext& context, const Ticket& request,
                std::unique_ptr<FlightDataStream>* data_stream) override;
 
