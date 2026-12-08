@@ -462,6 +462,16 @@ class ARROW_FLIGHT_EXPORT FlightClient {
     return DoExchange({}, descriptor);
   }
 
+  /// \brief Exchange messages asynchronously using the listener and its writer.
+  void DoExchangeAsync(const FlightCallOptions& options,
+                       const FlightDescriptor& descriptor,
+                       std::shared_ptr<AsyncFlightExchangeListener> listener);
+  /// \brief Exchange messages asynchronously with default options.
+  void DoExchangeAsync(const FlightDescriptor& descriptor,
+                       std::shared_ptr<AsyncFlightExchangeListener> listener) {
+    DoExchangeAsync({}, descriptor, std::move(listener));
+  }
+
   /// \brief Set server session option(s) by name/value. Sessions are generally
   /// persisted via HTTP cookies.
   /// \param[in] options Per-RPC options

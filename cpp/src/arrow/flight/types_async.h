@@ -169,6 +169,22 @@ class ARROW_FLIGHT_EXPORT AsyncFlightStreamListener
   virtual void OnSchema(std::shared_ptr<Schema> schema) = 0;
 };
 
+/// \brief Callbacks for an async DoExchange.
+///
+/// Reads are paced like DoGet, but start only on request. OnSchema fires within
+/// the read that reaches the schema, before that read's OnNext. An exchange may
+/// carry only metadata, without a schema.
+class ARROW_FLIGHT_EXPORT AsyncFlightExchangeListener : public AsyncFlightStreamListener {
+ public:
+  /// \brief The exchange writer, null until DoExchangeAsync() and usable until
+  /// OnFinish().
+  const std::shared_ptr<AsyncFlightMessageWriter>& writer() const { return writer_; }
+
+ private:
+  friend class FlightClient;
+  std::shared_ptr<AsyncFlightMessageWriter> writer_;
+};
+
 /// @}
 
 }  // namespace arrow::flight

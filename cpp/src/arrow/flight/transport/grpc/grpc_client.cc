@@ -732,19 +732,34 @@ class UnaryUnaryAsyncCall : public ::grpc::ClientUnaryReactor, public internal::
   }
 };
 
-class DoGetAsyncCall;
+class FlightDataSink {
+ public:
+  virtual ~FlightDataSink() = default;
+  virtual Status DeliverSchema(std::shared_ptr<Schema>) = 0;
+  virtual void DeliverChunk(FlightStreamChunk) = 0;
+};
+
+class ReadOnlyCallBase : public ::grpc::ClientReadReactor<pb::FlightData>,
+                         public internal::AsyncRpc {
+ public:
+  explicit ReadOnlyCallBase(const FlightCallOptions& options) : rpc(options) {}
+  ClientRpc rpc;
+  void OnReadSideDone() {}
+  void CancelWrites() {}
+  void StartWriteSide() {}
+};
 
 /// Hands what the decoder produces to the DoGet call that owns it.
 class DoGetDecoderListener final : public AsyncFlightDataListener {
  public:
-  explicit DoGetDecoderListener(DoGetAsyncCall* call) : call_(call) {}
+  explicit DoGetDecoderListener(FlightDataSink* call) : call_(call) {}
 
   using AsyncFlightDataListener::OnSchemaDecoded;
   Status OnSchemaDecoded(std::shared_ptr<Schema> schema) override;
   Future<> OnNext(FlightStreamChunk chunk) override;
 
  private:
-  DoGetAsyncCall* call_;
+  FlightDataSink* call_;
 };
 
 // The pointer bitcast hack below causes legitimate warnings, silence them.
@@ -760,26 +775,31 @@ class DoGetDecoderListener final : public AsyncFlightDataListener {
 /// for a request keeps it, so OnDone() never fires with messages left unread.
 /// User callbacks never run with mu_ held, and gRPC ops are started after
 /// releasing it.
-class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
-                       public internal::AsyncRpc {
+template <typename ReactorBase>
+class FlightDataReadCall : public ReactorBase, public FlightDataSink {
  public:
-  ClientRpc rpc;
-  pb::Ticket pb_ticket;
-
-  DoGetAsyncCall(const FlightCallOptions& options,
-                 std::shared_ptr<AsyncFlightStreamListener> listener,
-                 std::shared_ptr<GrpcGarbageBin> garbage_bin)
-      : rpc(options),
+  FlightDataReadCall(const FlightCallOptions& options,
+                     std::shared_ptr<AsyncFlightStreamListener> listener,
+                     std::shared_ptr<GrpcGarbageBin> garbage_bin, bool require_schema)
+      : ReactorBase(options),
         listener_(std::move(listener)),
         garbage_bin_(std::move(garbage_bin)),
         memory_manager_(options.memory_manager),
         decoder_listener_(std::make_shared<DoGetDecoderListener>(this)),
-        decoder_(decoder_listener_, options.read_options) {}
+        decoder_(decoder_listener_, options.read_options),
+        require_schema_(require_schema) {}
 
   void Start() {
-    AddHold();
-    StartRead(Cast(&read_data_));
-    StartCall();
+    this->AddHold();
+    this->StartWriteSide();
+    bool read = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      started_ = true;
+      if (require_schema_ || requested_ || cancelled_) read = reading_ = true;
+    }
+    if (read) this->StartRead(Cast(&read_data_));
+    this->StartCall();
   }
 
   void RequestNext() override {
@@ -788,24 +808,23 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
       if (done_ || cancelled_ || failed_ || end_of_stream_ || requested_) return;
       requested_ = true;
       // The read in flight, or the one being processed, picks the request up.
-      if (reading_) return;
+      if (!started_ || reading_) return;
       reading_ = true;
     }
-    StartRead(Cast(&read_data_));
+    this->StartRead(Cast(&read_data_));
   }
 
   void TryCancel() override {
-    bool start;
+    bool start = false;
     {
       std::lock_guard<std::mutex> lock(mu_);
       if (done_) return;
       cancelled_ = true;
-      start = !reading_;
-      reading_ = true;
+      if (started_ && !reading_) start = reading_ = true;
     }
-    rpc.context.TryCancel();
-    // A paused call has no read whose completion could release the hold.
-    if (start) StartRead(Cast(&read_data_));
+    this->rpc.context.TryCancel();
+    this->CancelWrites();
+    if (start) this->StartRead(Cast(&read_data_));
   }
 
   void OnReadDone(bool ok) override {
@@ -818,7 +837,8 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
       }
     }
     if (!ok) {
-      RemoveHold();
+      this->OnReadSideDone();
+      this->RemoveHold();
       return;
     }
     if (memory_manager_ && read_data_.body) {
@@ -842,15 +862,16 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
       if (cancelled_) {
         reading_ = false;
         lock.unlock();
-        RemoveHold();
+        this->OnReadSideDone();
+        this->RemoveHold();
         return;
       }
-      if (schema_seen_ && !requested_) {
+      if (!(require_schema_ && !schema_seen_) && !requested_) {
         reading_ = false;
         return;
       }
     }
-    StartRead(Cast(&read_data_));
+    this->StartRead(Cast(&read_data_));
   }
 
   void OnDone(const ::grpc::Status& status) override {
@@ -864,8 +885,8 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
       final_status = std::move(client_status_);
     } else if (!status.ok()) {
       // Same mapping as the sync DoGet, which recovers the server's Arrow status.
-      final_status = FromGrpcStatus(status, &rpc.context);
-    } else if (!schema_seen_) {
+      final_status = FromGrpcStatus(status, &this->rpc.context);
+    } else if (require_schema_ && !schema_seen_) {
       final_status =
           MakeFlightError(FlightStatusCode::Internal, "Server never sent a data message");
     } else {
@@ -881,7 +902,7 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
         flight::internal::ClientTransport::ReleaseAsyncRpc(listener.get()));
   }
 
-  Status DeliverSchema(std::shared_ptr<Schema> schema) {
+  Status DeliverSchema(std::shared_ptr<Schema> schema) override {
     {
       std::lock_guard<std::mutex> lock(mu_);
       schema_seen_ = true;
@@ -891,7 +912,7 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
     return Status::OK();
   }
 
-  void DeliverChunk(FlightStreamChunk chunk) {
+  void DeliverChunk(FlightStreamChunk chunk) override {
     {
       std::lock_guard<std::mutex> lock(mu_);
       // Unrequested chunks are app_metadata sent before the first request (on
@@ -911,8 +932,9 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
       failed_ = true;
       reading_ = false;
     }
-    rpc.context.TryCancel();
-    RemoveHold();
+    this->rpc.context.TryCancel();
+    this->OnReadSideDone();
+    this->RemoveHold();
   }
 
   /// Pretend to be pb::FlightData and intercept in SerializationTraits
@@ -928,11 +950,10 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
   internal::FlightData read_data_;
   Status client_status_;
 
+  const bool require_schema_;
   std::mutex mu_;
-  /// A read is outstanding or its completion is being processed. Start()
-  /// always reads, so this starts true: a RequestNext() or TryCancel() racing
-  /// with Start() must not start a second read.
-  bool reading_ = true;
+  bool started_ = false;
+  bool reading_ = false;
   bool requested_ = false;
   bool schema_seen_ = false;
   bool cancelled_ = false;
@@ -942,6 +963,15 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
 
   // Destruct last
   FinishedFlag finished;
+};
+
+class DoGetAsyncCall final : public FlightDataReadCall<ReadOnlyCallBase> {
+ public:
+  pb::Ticket pb_ticket;
+  DoGetAsyncCall(const FlightCallOptions& options,
+                 std::shared_ptr<AsyncFlightStreamListener> listener,
+                 std::shared_ptr<GrpcGarbageBin> garbage_bin)
+      : FlightDataReadCall(options, std::move(listener), std::move(garbage_bin), true) {}
 };
 
 /// A server stream that reads only when requested.
@@ -1177,6 +1207,15 @@ class BidiAsyncCallBase : public ::grpc::ClientBidiReactor<pb::FlightData, Respo
   FlightPayload write_payload_;
   Future<> pending_write_;
   Future<> pending_writes_done_;
+};
+
+class DoExchangeAsyncCall final
+    : public FlightDataReadCall<BidiAsyncCallBase<pb::FlightData>> {
+ public:
+  DoExchangeAsyncCall(const FlightCallOptions& options,
+                      std::shared_ptr<AsyncFlightExchangeListener> listener,
+                      std::shared_ptr<GrpcGarbageBin> garbage_bin)
+      : FlightDataReadCall(options, std::move(listener), std::move(garbage_bin), false) {}
 };
 
 class DoPutAsyncCall final : public BidiAsyncCallBase<pb::PutResult> {
@@ -1692,6 +1731,16 @@ class GrpcClientImpl : public internal::ClientTransport {
     raw->Start();
   }
 
+  void DoExchangeAsync(const FlightCallOptions& options,
+                       std::shared_ptr<AsyncFlightExchangeListener> listener) override {
+    auto call = std::make_unique<DoExchangeAsyncCall>(options, listener, garbage_bin_);
+    LISTENER_NOT_OK(listener, call->rpc.SetToken(auth_handler_.get()));
+    stub_->experimental_async()->DoExchange(&call->rpc.context, call.get());
+    auto* raw = call.get();
+    ClientTransport::SetAsyncRpc(listener.get(), std::move(call));
+    raw->Start();
+  }
+
   void DoGetAsync(const FlightCallOptions& options, const Ticket& ticket,
                   std::shared_ptr<AsyncFlightStreamListener> listener) override {
     auto call = std::make_unique<DoGetAsyncCall>(options, listener, garbage_bin_);
@@ -1743,6 +1792,11 @@ class GrpcClientImpl : public internal::ClientTransport {
 
   void DoPutAsync(const FlightCallOptions& options,
                   std::shared_ptr<AsyncFlightPutListener> listener) override {
+    listener->OnFinish(CheckAsyncSupport());
+  }
+
+  void DoExchangeAsync(const FlightCallOptions& options,
+                       std::shared_ptr<AsyncFlightExchangeListener> listener) override {
     listener->OnFinish(CheckAsyncSupport());
   }
 
