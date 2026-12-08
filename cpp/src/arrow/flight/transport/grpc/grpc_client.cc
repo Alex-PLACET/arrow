@@ -654,6 +654,24 @@ class GrpcGarbageBin {
   std::deque<std::unique_ptr<internal::AsyncRpc>> garbage_bin_;
 };
 
+arrow::Result<FlightInfo> FromProtoValue(const pb::FlightInfo& pb) {
+  FlightInfo::Data data;
+  RETURN_NOT_OK(internal::FromProto(pb, &data));
+  return FlightInfo(std::move(data));
+}
+
+arrow::Result<PollInfo> FromProtoValue(const pb::PollInfo& pb) {
+  PollInfo info;
+  RETURN_NOT_OK(internal::FromProto(pb, &info));
+  return info;
+}
+
+arrow::Result<SchemaResult> FromProtoValue(const pb::SchemaResult& pb) {
+  SchemaResult result;
+  RETURN_NOT_OK(internal::FromProto(pb, &result));
+  return result;
+}
+
 template <typename Result, typename Request, typename Response>
 class UnaryUnaryAsyncCall : public ::grpc::ClientUnaryReactor, public internal::AsyncRpc {
  public:
@@ -679,10 +697,11 @@ class UnaryUnaryAsyncCall : public ::grpc::ClientUnaryReactor, public internal::
 
   void OnDone(const ::grpc::Status& status) override {
     if (status.ok()) {
-      FlightInfo::Data info_data;
-      client_status = internal::FromProto(pb_response, &info_data);
-      if (client_status.ok()) {
-        listener->OnNext(FlightInfo{std::move(info_data)});
+      auto value = FromProtoValue(pb_response);
+      if (value.ok()) {
+        listener->OnNext(value.MoveValueUnsafe());
+      } else {
+        client_status = value.status();
       }
     }
     Finish(status);
@@ -1303,6 +1322,35 @@ class GrpcClientImpl : public internal::ClientTransport {
     raw->StartCall();
   }
 
+  void PollFlightInfoAsync(const FlightCallOptions& options,
+                           const FlightDescriptor& descriptor,
+                           std::shared_ptr<AsyncListener<PollInfo>> listener) override {
+    using AsyncCall = UnaryUnaryAsyncCall<PollInfo, pb::FlightDescriptor, pb::PollInfo>;
+    auto call = std::make_unique<AsyncCall>(options, listener, garbage_bin_);
+    LISTENER_NOT_OK(listener, internal::ToProto(descriptor, &call->pb_request));
+    LISTENER_NOT_OK(listener, call->rpc.SetToken(auth_handler_.get()));
+    stub_->experimental_async()->PollFlightInfo(&call->rpc.context, &call->pb_request,
+                                                &call->pb_response, call.get());
+    auto* raw = call.get();
+    ClientTransport::SetAsyncRpc(listener.get(), std::move(call));
+    raw->StartCall();
+  }
+
+  void GetSchemaAsync(const FlightCallOptions& options,
+                      const FlightDescriptor& descriptor,
+                      std::shared_ptr<AsyncListener<SchemaResult>> listener) override {
+    using AsyncCall =
+        UnaryUnaryAsyncCall<SchemaResult, pb::FlightDescriptor, pb::SchemaResult>;
+    auto call = std::make_unique<AsyncCall>(options, listener, garbage_bin_);
+    LISTENER_NOT_OK(listener, internal::ToProto(descriptor, &call->pb_request));
+    LISTENER_NOT_OK(listener, call->rpc.SetToken(auth_handler_.get()));
+    stub_->experimental_async()->GetSchema(&call->rpc.context, &call->pb_request,
+                                           &call->pb_response, call.get());
+    auto* raw = call.get();
+    ClientTransport::SetAsyncRpc(listener.get(), std::move(call));
+    raw->StartCall();
+  }
+
   void DoGetAsync(const FlightCallOptions& options, const Ticket& ticket,
                   std::shared_ptr<AsyncFlightStreamListener> listener) override {
     auto call = std::make_unique<DoGetAsyncCall>(options, listener, garbage_bin_);
@@ -1320,6 +1368,18 @@ class GrpcClientImpl : public internal::ClientTransport {
   void GetFlightInfoAsync(const FlightCallOptions& options,
                           const FlightDescriptor& descriptor,
                           std::shared_ptr<AsyncListener<FlightInfo>> listener) override {
+    listener->OnFinish(CheckAsyncSupport());
+  }
+
+  void PollFlightInfoAsync(const FlightCallOptions& options,
+                           const FlightDescriptor& descriptor,
+                           std::shared_ptr<AsyncListener<PollInfo>> listener) override {
+    listener->OnFinish(CheckAsyncSupport());
+  }
+
+  void GetSchemaAsync(const FlightCallOptions& options,
+                      const FlightDescriptor& descriptor,
+                      std::shared_ptr<AsyncListener<SchemaResult>> listener) override {
     listener->OnFinish(CheckAsyncSupport());
   }
 

@@ -191,8 +191,16 @@ class ARROW_FLIGHT_EXPORT ClientTransport {
   virtual Status PollFlightInfo(const FlightCallOptions& options,
                                 const FlightDescriptor& descriptor,
                                 std::unique_ptr<PollInfo>* info);
+  /// Asynchronously poll for flight information.
+  virtual void PollFlightInfoAsync(const FlightCallOptions& options,
+                                   const FlightDescriptor& descriptor,
+                                   std::shared_ptr<AsyncListener<PollInfo>> listener);
   virtual arrow::Result<std::unique_ptr<SchemaResult>> GetSchema(
       const FlightCallOptions& options, const FlightDescriptor& descriptor);
+  /// Asynchronously fetch a flight schema.
+  virtual void GetSchemaAsync(const FlightCallOptions& options,
+                              const FlightDescriptor& descriptor,
+                              std::shared_ptr<AsyncListener<SchemaResult>> listener);
   virtual Status ListFlights(const FlightCallOptions& options, const Criteria& criteria,
                              std::unique_ptr<FlightListing>* listing);
   virtual Status DoGet(const FlightCallOptions& options, const Ticket& ticket,

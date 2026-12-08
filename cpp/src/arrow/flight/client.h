@@ -307,6 +307,23 @@ class ARROW_FLIGHT_EXPORT FlightClient {
     return PollFlightInfo({}, descriptor);
   }
 
+  /// \brief Poll for flight information asynchronously using a listener.
+  void PollFlightInfoAsync(const FlightCallOptions& options,
+                           const FlightDescriptor& descriptor,
+                           std::shared_ptr<AsyncListener<PollInfo>> listener);
+  /// \brief Poll for flight information asynchronously with default options.
+  void PollFlightInfoAsync(const FlightDescriptor& descriptor,
+                           std::shared_ptr<AsyncListener<PollInfo>> listener) {
+    PollFlightInfoAsync({}, descriptor, std::move(listener));
+  }
+  /// \brief Poll for flight information asynchronously using a future.
+  arrow::Future<PollInfo> PollFlightInfoAsync(const FlightCallOptions& options,
+                                              const FlightDescriptor& descriptor);
+  /// \brief Poll asynchronously using a future and default options.
+  arrow::Future<PollInfo> PollFlightInfoAsync(const FlightDescriptor& descriptor) {
+    return PollFlightInfoAsync({}, descriptor);
+  }
+
   /// \brief Request schema for a single flight, which may be an existing
   /// dataset or a command to be executed
   /// \param[in] options Per-RPC options
@@ -319,6 +336,23 @@ class ARROW_FLIGHT_EXPORT FlightClient {
   arrow::Result<std::unique_ptr<SchemaResult>> GetSchema(
       const FlightDescriptor& descriptor) {
     return GetSchema({}, descriptor);
+  }
+
+  /// \brief Request a schema asynchronously using a listener.
+  void GetSchemaAsync(const FlightCallOptions& options,
+                      const FlightDescriptor& descriptor,
+                      std::shared_ptr<AsyncListener<SchemaResult>> listener);
+  /// \brief Request a schema asynchronously with default options.
+  void GetSchemaAsync(const FlightDescriptor& descriptor,
+                      std::shared_ptr<AsyncListener<SchemaResult>> listener) {
+    GetSchemaAsync({}, descriptor, std::move(listener));
+  }
+  /// \brief Request a schema asynchronously using a future.
+  arrow::Future<SchemaResult> GetSchemaAsync(const FlightCallOptions& options,
+                                             const FlightDescriptor& descriptor);
+  /// \brief Request a schema asynchronously using a future and default options.
+  arrow::Future<SchemaResult> GetSchemaAsync(const FlightDescriptor& descriptor) {
+    return GetSchemaAsync({}, descriptor);
   }
 
   /// \brief List all available flights known to the server

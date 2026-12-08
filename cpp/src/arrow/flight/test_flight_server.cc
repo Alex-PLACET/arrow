@@ -114,6 +114,19 @@ Status TestFlightServer::GetFlightInfo(const ServerCallContext& context,
   return Status::Invalid("Flight not found: ", request.ToString());
 }
 
+Status TestFlightServer::PollFlightInfo(const ServerCallContext& context,
+                                        const FlightDescriptor& request,
+                                        std::unique_ptr<PollInfo>* out) {
+  for (const auto& flight : ExampleFlightInfo()) {
+    if (flight.descriptor().Equals(request)) {
+      *out = std::make_unique<PollInfo>(std::make_unique<FlightInfo>(flight),
+                                        std::nullopt, 1.0, std::nullopt);
+      return Status::OK();
+    }
+  }
+  return Status::Invalid("Flight not found: ", request.ToString());
+}
+
 Status TestFlightServer::DoGet(const ServerCallContext& context, const Ticket& request,
                                std::unique_ptr<FlightDataStream>* data_stream) {
   // Test for ARROW-5095

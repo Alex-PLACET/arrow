@@ -656,10 +656,46 @@ arrow::Result<std::unique_ptr<PollInfo>> FlightClient::PollFlightInfo(
   return info;
 }
 
+void FlightClient::PollFlightInfoAsync(
+    const FlightCallOptions& options, const FlightDescriptor& descriptor,
+    std::shared_ptr<AsyncListener<PollInfo>> listener) {
+  if (auto status = CheckOpen(); !status.ok()) {
+    listener->OnFinish(std::move(status));
+    return;
+  }
+  transport_->PollFlightInfoAsync(options, descriptor, std::move(listener));
+}
+
+arrow::Future<PollInfo> FlightClient::PollFlightInfoAsync(
+    const FlightCallOptions& options, const FlightDescriptor& descriptor) {
+  RETURN_NOT_OK(CheckOpen());
+  auto [listener, future] = UnaryUnaryAsyncListener<PollInfo>::Make();
+  transport_->PollFlightInfoAsync(options, descriptor, std::move(listener));
+  return future;
+}
+
 arrow::Result<std::unique_ptr<SchemaResult>> FlightClient::GetSchema(
     const FlightCallOptions& options, const FlightDescriptor& descriptor) {
   RETURN_NOT_OK(CheckOpen());
   return transport_->GetSchema(options, descriptor);
+}
+
+void FlightClient::GetSchemaAsync(const FlightCallOptions& options,
+                                  const FlightDescriptor& descriptor,
+                                  std::shared_ptr<AsyncListener<SchemaResult>> listener) {
+  if (auto status = CheckOpen(); !status.ok()) {
+    listener->OnFinish(std::move(status));
+    return;
+  }
+  transport_->GetSchemaAsync(options, descriptor, std::move(listener));
+}
+
+arrow::Future<SchemaResult> FlightClient::GetSchemaAsync(
+    const FlightCallOptions& options, const FlightDescriptor& descriptor) {
+  RETURN_NOT_OK(CheckOpen());
+  auto [listener, future] = UnaryUnaryAsyncListener<SchemaResult>::Make();
+  transport_->GetSchemaAsync(options, descriptor, std::move(listener));
+  return future;
 }
 
 arrow::Result<std::unique_ptr<FlightListing>> FlightClient::ListFlights() {

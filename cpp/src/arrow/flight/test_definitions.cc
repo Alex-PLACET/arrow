@@ -1921,6 +1921,33 @@ void AsyncClientTest::TestGetFlightInfoFuture() {
   ASSERT_EQ(100000, info.total_bytes());
 }
 
+void AsyncClientTest::TestPollFlightInfo() {
+  auto descr = FlightDescriptor::Command("my_command");
+  auto future = client_->PollFlightInfoAsync(descr);
+  ASSERT_FINISHES_OK(future);
+  const auto& info = future.result().ValueUnsafe();
+  ASSERT_EQ(descr, info.info->descriptor());
+  ASSERT_EQ(1000, info.info->total_records());
+  ASSERT_EQ(1.0, info.progress);
+  ASSERT_FALSE(info.descriptor.has_value());
+
+  auto missing = client_->PollFlightInfoAsync(FlightDescriptor::Command("unknown"));
+  ASSERT_FINISHES_AND_RAISES(Invalid, missing);
+  ASSERT_THAT(missing.status().ToString(), ::testing::HasSubstr("Flight not found"));
+}
+
+void AsyncClientTest::TestGetSchema() {
+  auto future = client_->GetSchemaAsync(FlightDescriptor::Path({"examples", "ints"}));
+  ASSERT_FINISHES_OK(future);
+  ipc::DictionaryMemo memo;
+  ASSERT_OK_AND_ASSIGN(auto schema, future.result().ValueUnsafe().GetSchema(&memo));
+  AssertSchemaEqual(*ExampleIntSchema(), *schema);
+
+  auto missing = client_->GetSchemaAsync(FlightDescriptor::Path({"missing"}));
+  ASSERT_FINISHES_AND_RAISES(Invalid, missing);
+  ASSERT_THAT(missing.status().ToString(), ::testing::HasSubstr("Flight not found"));
+}
+
 void AsyncClientTest::TestListenerLifetime() {
   arrow::Future<FlightInfo> future = arrow::Future<FlightInfo>::Make();
 
