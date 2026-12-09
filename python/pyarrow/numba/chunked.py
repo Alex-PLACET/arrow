@@ -17,11 +17,12 @@
 
 """``ChunkedArray`` support: one column, several ArrowArrays, no copy.
 
-A chunked column keeps every chunk's ``ArrowArray`` in one block allocated per
-call, and finds an element's chunk over the chunk starts (see ``_locate``).
-The chunk count is not part of the type, so a column compiles once whatever
-its chunking. ``Table`` is the same thing with the chunks one level deeper
-(under ``column(0)``): it shares this type.
+A chunked column borrows every chunk's ``ArrowArray`` into one block allocated
+per call (metadata and buffer addresses only: the argument owns the buffers),
+and finds an element's chunk over the chunk starts (see ``_locate``). The chunk
+count is not part of the type, so a column compiles once whatever its
+chunking. ``Table`` is the same thing with the chunks one level deeper (under
+``column(0)``): it shares this type.
 """
 
 from __future__ import annotations
@@ -41,9 +42,8 @@ from numba.core.typing.context import BaseContext as TypingContext
 
 import pyarrow as pa
 
-from ._capsule import take_chunks_into
-from ._utils import int64_t
-from .array import _array_type, _call_ll, _release_ll, _safe_buffers_ll
+from ._utils import get_pyarrow_cpp_func, int64_t
+from .array import _array_type
 from .array_access import _checked_index, is_valid, ll_array_get, ll_array_is_null
 
 
@@ -126,17 +126,16 @@ for _field in ("length", "starts", "chunks", "n_chunks"):
 
 
 @nbext.unbox(PyArrowChunkedType)
-def unbox_chunked(typ: PyArrowChunkedType, obj: ir.Value,
-                  c: PythonAPI) -> nbext.NativeValue:
-    """Move every chunk's ArrowArray into one block; no concatenation.
+def unbox_chunked(
+    typ: PyArrowChunkedType, obj: ir.Value, c: PythonAPI
+) -> nbext.NativeValue:
+    """Borrow every chunk's ArrowArray from the column, in one C call.
 
-    One Python call moves the column's ``ArrowArrayStream`` here; every chunk
-    then comes through its ``get_next``, with no Python per chunk. Each chunk
-    struct has its own release callback, so the stream is released as soon
-    as the chunks are out. The block holds, per chunk, its struct, its start,
-    and its buffer pointers (``_safe_buffers_ll``'s copy). It lives for the
-    call: the cleanup releases the chunks and frees it, and so does a failed
-    unbox, whose cleanup Numba never runs.
+    ``PyArrow_BorrowChunks`` unwraps the ``ChunkedArray`` (or the Table's
+    first column) and writes one descriptor per chunk into a single block:
+    metadata plus buffer addresses, with ``release`` left NULL because the
+    argument owns those buffers for the whole call. The cleanup only frees
+    the block, once.
 
     Parameters
     ----------
@@ -149,116 +148,29 @@ def unbox_chunked(typ: PyArrowChunkedType, obj: ir.Value,
     """
     builder = c.builder
     voidptr = cgutils.voidptr_t
-    is_error_ptr = cgutils.alloca_once_value(builder, cgutils.false_bit)
-    length_ptr = cgutils.alloca_once_value(builder, int64_t(0))
-    n_ptr = cgutils.alloca_once_value(builder, int64_t(0))
-    block_ptr = cgutils.alloca_once_value(builder, ir.Constant(voidptr, None))
-    # ArrowArrayStream: get_schema, get_next, get_last_error, release, private
-    stream = cgutils.alloca_once(builder, ir.LiteralStructType([voidptr] * 5),
-                                 zfill=True)
-    builder.store(ir.Constant(stream.type.pointee, None), stream)
+    chunks_ptr = cgutils.alloca_once(builder, voidptr)
+    starts_ptr = cgutils.alloca_once(builder, voidptr)
+    n_ptr = cgutils.alloca_once(builder, int64_t)
+    length_ptr = cgutils.alloca_once(builder, int64_t)
 
-    count = _call_ll(c, take_chunks_into, stream, typ.arrow_type, obj)
-    with builder.if_else(cgutils.is_null(builder, count)) as (failed, ok):
-        with failed:
-            builder.store(cgutils.true_bit, is_error_ptr)
-        with ok:
-            builder.store(builder.sext(c.pyapi.long_as_longlong(count),
-                                       int64_t), n_ptr)
-    c.pyapi.decref(count)     # Py_DecRef ignores NULL
-    n = builder.load(n_ptr)
+    ret = builder.call(get_pyarrow_cpp_func(builder, "PyArrow_BorrowChunks"), [
+        builder.bitcast(obj, voidptr),
+        ir.Constant(cgutils.int32_t, typ.arrow_type.num_buffers),
+        *(builder.bitcast(slot, voidptr)
+          for slot in (chunks_ptr, starts_ptr, n_ptr, length_ptr))])
 
-    struct_t = c.context.get_data_type(typ.array_type)
-    ptr_t = c.context.get_value_type(nbt.uint8).as_pointer()
-    n_buffers = typ.arrow_type.num_buffers
-    struct_size = c.context.get_abi_sizeof(struct_t)
-    per_chunk = struct_size + 8 + 8 * n_buffers
+    def free() -> None:
+        builder.call(get_pyarrow_cpp_func(builder, "PyArrow_FreeBorrowedChunks"),
+                     [builder.load(chunks_ptr)])
 
-    def areas(block):
-        """``(chunks, starts, copies)`` inside *block*.
-
-        Parameters
-        ----------
-        block : ir.Value
-            Start of the chunk table.
-        """
-        return (builder.bitcast(block, struct_t.as_pointer()),
-                builder.bitcast(builder.gep(block, [builder.mul(
-                    n, int64_t(struct_size))]), int64_t.as_pointer()),
-                builder.bitcast(builder.gep(block, [builder.mul(
-                    n, int64_t(struct_size + 8))]), ptr_t.as_pointer()))
-
-    with builder.if_then(builder.not_(builder.load(is_error_ptr))):
-        # unchecked: the checked form raises through the native calling
-        # convention, which the Python wrapper unboxing runs in does not have
-        block = c.context.nrt.allocate_unchecked(
-            builder, builder.mul(n, int64_t(per_chunk)))
-        builder.store(block, block_ptr)
-        with builder.if_else(cgutils.is_null(builder, block)) as (failed, ok):
-            with failed:
-                c.pyapi.err_set_string("PyExc_MemoryError",
-                                       "cannot allocate the chunk table")
-                builder.store(cgutils.true_bit, is_error_ptr)
-            with ok:
-                cgutils.memset(builder, block,
-                               builder.mul(n, int64_t(per_chunk)), 0)
-                chunks, starts, copies = areas(block)
-                get_next = builder.bitcast(
-                    builder.load(cgutils.gep(builder, stream, 0, 1)),
-                    ir.FunctionType(ir.IntType(32),
-                                    [voidptr, voidptr]).as_pointer())
-                with cgutils.for_range(builder, n) as loop:
-                    k = loop.index
-                    slot = builder.gep(chunks, [k])
-                    status = builder.call(get_next, [
-                        builder.bitcast(stream, voidptr),
-                        builder.bitcast(slot, voidptr)])
-                    with builder.if_then(builder.icmp_signed(
-                            '!=', status, status.type(0)), likely=False):
-                        c.pyapi.err_set_string(
-                            "PyExc_RuntimeError",
-                            "cannot read a chunk of the Arrow column")
-                        builder.store(cgutils.true_bit, is_error_ptr)
-                    proxy = c.context.make_helper(builder, typ.array_type,
-                                                  ref=slot)
-                    _safe_buffers_ll(c.context, builder, proxy, n_buffers,
-                                     builder.gep(copies, [builder.mul(
-                                         k, int64_t(n_buffers))]))
-                    # a chunk starts where the previous one ended; field 0 of
-                    # the ArrowArray is its length
-                    start = builder.load(length_ptr)
-                    builder.store(start, builder.gep(starts, [k]))
-                    builder.store(builder.add(start, builder.load(
-                        cgutils.gep(builder, slot, 0, 0))), length_ptr)
-
-    # the chunks outlive the stream: release it now, whatever happened
-    release = builder.load(cgutils.gep(builder, stream, 0, 3))
-    with builder.if_then(cgutils.is_not_null(builder, release)):
-        builder.call(builder.bitcast(release, ir.FunctionType(
-            ir.VoidType(), [voidptr]).as_pointer()),
-            [builder.bitcast(stream, voidptr)])
-
-    def release_all():
-        block = builder.load(block_ptr)
-        with builder.if_then(cgutils.is_not_null(builder, block)):
-            chunks = builder.bitcast(block, struct_t.as_pointer())
-            with cgutils.for_range(builder, n) as loop:
-                # never-filled slots are zeroed: their release is a no-op
-                _release_ll(builder, builder.gep(chunks, [loop.index]))
-            c.context.nrt.free(builder, block)
-
-    is_error = builder.load(is_error_ptr)
-    with builder.if_then(is_error):
-        release_all()
-
-    chunks, starts, _ = areas(builder.load(block_ptr))
     model = cgutils.create_struct_proxy(typ)(c.context, builder)
-    model.chunks = chunks
-    model.starts = starts
-    model.n_chunks = n
+    model.chunks = builder.bitcast(builder.load(chunks_ptr), c.context.get_data_type(
+        typ.array_type).as_pointer())
+    model.starts = builder.bitcast(builder.load(starts_ptr), int64_t.as_pointer())
+    model.n_chunks = builder.load(n_ptr)
     model.length = builder.load(length_ptr)
-    return nbext.NativeValue(model._getvalue(), cleanup=release_all,
-                             is_error=is_error)
+    return nbext.NativeValue(model._getvalue(), cleanup=free,
+                             is_error=builder.icmp_signed("!=", ret, ret.type(1)))
 
 
 @nbext.overload(len)

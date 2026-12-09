@@ -24,17 +24,9 @@ pyarrow imports the capsules (zero copy); the compiled code then reads the
 
 from __future__ import annotations
 
-import ctypes
 from collections.abc import Hashable
 
 import pyarrow as pa
-
-_capsule_pointer = ctypes.pythonapi.PyCapsule_GetPointer
-_capsule_pointer.restype = ctypes.c_void_p
-_capsule_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
-# ArrowArrayStream: get_schema, get_next, get_last_error, release, private_data
-_STREAM_SIZE = 5 * ctypes.sizeof(ctypes.c_void_p)
-_STREAM_RELEASE = 3 * ctypes.sizeof(ctypes.c_void_p)
 
 
 def no_protocol(obj: object) -> TypeError:
@@ -97,13 +89,14 @@ def array_from(obj: object, concat: bool = True) -> pa.Array:
 def take_array_into(obj: object, addr: int, dtype: pa.DataType) -> None:
     """Export *obj*'s array into the Numba struct at *addr*.
 
-    Nothing is copied: the struct owns the buffers, and the compiled code's
-    cleanup calls its release callback.
+    The producer goes through ``__arrow_c_array__`` or a single-chunk
+    ``__arrow_c_stream__``. Nothing is copied: the struct owns the buffers,
+    and the compiled code's cleanup calls its release callback.
 
     Parameters
     ----------
     obj : object
-        ``pa.Array`` or Arrow PyCapsule producer.
+        Arrow PyCapsule producer.
     addr : int
         Address of the destination struct.
     dtype : pa.DataType
@@ -116,35 +109,6 @@ def take_array_into(obj: object, addr: int, dtype: pa.DataType) -> None:
             raise TypeError(f"producer exported {obj.type}, but the compiled "
                             f"code was typed for {dtype}")
     obj._export_to_c(addr)
-
-
-def take_chunks_into(obj: pa.ChunkedArray | pa.Table, addr: int,
-                     dtype: pa.DataType) -> int:
-    """Move a column's ``ArrowArrayStream`` to *addr*; returns its chunk count.
-
-    One Python call per column: the compiled code pulls every chunk through
-    the stream's ``get_next``, where a call per chunk cost about 1 us each.
-    A ``Table`` is read as its first column. *dtype* is the column's type,
-    which the stream already carries; it is here to match
-    ``take_array_into``'s call.
-
-    Parameters
-    ----------
-    obj : pa.ChunkedArray | pa.Table
-        The column, or the Table whose first column is read.
-    addr : int
-        Address of the destination ``ArrowArrayStream``.
-    dtype : pa.DataType
-        Arrow type of the column.
-    """
-    if isinstance(obj, pa.Table):
-        obj = obj.column(0)
-    capsule = obj.__arrow_c_stream__()
-    source = _capsule_pointer(capsule, b"arrow_array_stream")
-    ctypes.memmove(addr, source, _STREAM_SIZE)
-    # moved: the capsule's destructor must not release it as well
-    ctypes.c_void_p.from_address(source + _STREAM_RELEASE).value = None
-    return obj.num_chunks
 
 
 _DTYPE_CACHE: dict[tuple[type, Hashable], pa.DataType] = {}
