@@ -17,8 +17,9 @@
 
 """Array builders: per-element code generation.
 
-The type and typing rules are in ``builder_types``. Here: construction, the
-NRT destructor, ``append``, ``reserve`` and ``finish``. Each buffer is a slot
+The type and typing rules are in ``builder_types``, bulk appends in
+``builder_bulk``. Here: construction, the NRT destructor, ``append``,
+``reserve`` and ``finish``. Each buffer is a slot
 of the builder's payload, written through the ``poolbuffer`` helpers.
 """
 
@@ -263,8 +264,13 @@ def bytes_data(typingctx: TypingContext, value_type: nbt.Type) -> object:
     return signature(nbt.voidptr, value_type), codegen
 
 
+def _no_flag(valid: nbt.Type) -> bool:
+    """True when ``append`` was called without its *valid* argument."""
+    return valid is None or isinstance(valid, (nbt.Omitted, nbt.NoneType))
+
+
 @nbext.overload_method(ArrayBuilderType, 'append', inline="always")
-def builder_append(builder, value):
+def builder_append(builder, value, valid=None):
     """
     Append a value to the array builder.
 
@@ -274,24 +280,40 @@ def builder_append(builder, value):
         The array builder instance.
     value : nbt.Type
         The value to append.
+    valid : nbt.Type, optional
+        Numba type of the validity flag, when one is passed.
     """
+    if not _no_flag(valid):
+        # append(value, valid): the bit comes from the flag, and the value is
+        # stored either way (a null's slot is undefined). Fixed width only:
+        # a var-width null writes no bytes, so it cannot share the valid path.
+        if (_is_var_width(builder.arrow_type) or value == nbt.none
+                or not isinstance(valid, nbt.Boolean)):
+            return
+
+        def append_flagged(builder, value, valid=None):
+            _append_validity(builder, valid)
+            _append_value(builder, value)
+            builder_increment_null_count(builder, not valid)
+        return append_flagged
+
     if _is_var_width(builder.arrow_type):
         if value == nbt.none:
-            def append_null(builder, value):
+            def append_null(builder, value, valid=None):
                 _append_validity(builder, False)
                 _append_offset(builder, _values_size(builder))
                 builder_increment_null_count(builder, True)
             return append_null
 
         if isinstance(value, nbt.Bytes):
-            def append_bytes(builder, value):
+            def append_bytes(builder, value, valid=None):
                 _append_value_bytes(builder, bytes_data(value), len(value))
                 _append_validity(builder, True)
                 _append_offset(builder, _values_size(builder))
             return append_bytes
 
         if isinstance(value, StringViewType):
-            def append_view(builder, value):
+            def append_view(builder, value, valid=None):
                 if value.valid:
                     _append_value_bytes(builder, string_view_data(value),
                                         value.end - value.start)
@@ -309,13 +331,13 @@ def builder_append(builder, value):
         zero = (0.0 if isinstance(element, nbt.Float)
                 else False if element == nbt.boolean else 0)
 
-        def append_impl(builder, value):
+        def append_impl(builder, value, valid=None):
             _append_validity(builder, False)
             _append_value(builder, zero)
             builder_increment_null_count(builder, True)
         return append_impl
     else:
-        def append_impl(builder, value):
+        def append_impl(builder, value, valid=None):
             _append_validity(builder, True)
             _append_value(builder, value)
         return append_impl
@@ -405,3 +427,7 @@ def builder_finish(context: BaseContext, builder: ir.IRBuilder,
         setattr(out, name, getattr(exported, name))
     out.meminfo = meminfo
     return out._getvalue()
+
+
+# imported last: the bulk lowerings build on the ones registered above
+from . import builder_bulk  # noqa: E402,F401
