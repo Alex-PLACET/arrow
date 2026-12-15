@@ -72,6 +72,24 @@ binary scalars are not supported.
 >>> describe(pa.array([[1], None]), pa.list_(pa.int64()), pa.scalar(3))
 (2, 1, True, 3)
 
+Boolean reductions
+------------------
+Inside ``@njit``, boolean arrays and chunked columns provide ``sum()``,
+``count()``, ``any()`` and ``all()``. They reduce packed bitmap words rather
+than reading individual elements; chunks are not concatenated. Slices and
+validity bitmaps are respected, and ``any``/``all`` stop when decided.
+
+These methods skip nulls, matching Arrow's default reductions. ``sum``
+counts true values, ``count`` counts non-null values. With no non-null
+values, ``sum``, ``any`` and ``all`` return ``None``; ``count`` returns zero.
+Only the no-argument forms are supported::
+
+    >>> @nb.njit
+    ... def boolean_stats(a):
+    ...     return a.sum(), a.count(), a.any(), a.all()
+    >>> boolean_stats(pa.array([True, None, False]))
+    (1, 2, True, False)
+
 Producers
 ---------
 pyarrow arrays are accepted as they are. A ``ChunkedArray`` keeps its chunks,
@@ -195,6 +213,7 @@ A built array can be returned to Python once.
 from __future__ import annotations
 
 from . import batch, chunked  # noqa: F401  (registers their types)
+from . import boolean  # noqa: F401  (registers packed reductions)
 from . import datatype, scalar  # noqa: F401  (registers their types)
 from ._capsule import array_from as from_any
 from .array import register_producer
