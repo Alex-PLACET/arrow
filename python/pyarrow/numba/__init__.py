@@ -15,10 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Run Numba compiled code on Arrow arrays.
+"""Run Numba compiled code on Arrow arrays, and build Arrow arrays in it.
 
 Reading is zero-copy: the producer's buffers are passed to the compiled code,
-never copied. The null test is emitted only for arrays that have nulls.
+never copied. Building appends into pool-backed buffers and hands them to
+Arrow on ``finish()``. The null test is emitted only for arrays that have
+nulls.
 
 >>> import numba as nb
 >>> import pyarrow as pa
@@ -62,19 +64,70 @@ String and binary scalars are not supported.
 Limits
 ------
 * Returning an array *argument* raises ``NotImplementedError`` at compile
-  time: its buffers are released when the call returns.
+  time: its buffers are released when the call returns. Return a built array
+  instead.
 * An array argument borrows the caller's buffers for the duration of the
   call only. Keeping one past the call, in a ``numba.typed.List``, a typed
   ``Dict`` or a jitclass, leaves it pointing at released memory: a later read
-  returns garbage or crashes. Keep the values themselves.
+  returns garbage or crashes. Keep the values themselves, or build an array.
+
+Building
+--------
+One builder per supported type: ``Int8Builder`` … ``UInt64Builder``,
+``Float32Builder``, ``Float64Builder`` and ``BoolBuilder``. ``append(value)``
+appends a value, ``append(None)`` a null, and ``reserve(n)`` preallocates.
+
+Builders and built arrays are reference-counted by Numba's runtime: an
+unfinished builder, or a built array that is not returned, is freed with its
+last reference, and a builder may be passed to or returned from other compiled
+functions. ``finish()`` hands the buffers to the array and leaves the builder
+spent: any later ``append``, ``reserve`` or ``finish`` raises ``RuntimeError``.
+A built array can be returned to Python once.
+
+>>> from pyarrow.numba import Float64Builder
+>>> @nb.njit
+... def build():
+...     b = Float64Builder()
+...     b.reserve(3)
+...     b.append(1.5)
+...     b.append(None)
+...     return b.finish()
+>>> build().to_pylist()
+[1.5, None]
 """
 
 from __future__ import annotations
 
 from . import datatype, scalar  # noqa: F401  (registers their types)
 from .array_access import is_valid
+from .builder import (
+    BoolBuilder,
+    Float32Builder,
+    Float64Builder,
+    Int8Builder,
+    Int16Builder,
+    Int32Builder,
+    Int64Builder,
+    UInt8Builder,
+    UInt16Builder,
+    UInt32Builder,
+    UInt64Builder,
+)
 
-__all__ = ["is_valid"]
+__all__ = [
+    "BoolBuilder",
+    "Float32Builder",
+    "Float64Builder",
+    "Int8Builder",
+    "Int16Builder",
+    "Int32Builder",
+    "Int64Builder",
+    "UInt8Builder",
+    "UInt16Builder",
+    "UInt32Builder",
+    "UInt64Builder",
+    "is_valid",
+]
 
 
 def _register() -> bool:

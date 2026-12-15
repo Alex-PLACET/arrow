@@ -20,7 +20,9 @@
 An array is unboxed as the C ``ArrowArray`` struct itself (by value), so the
 compiled code reads a producer's buffers without pyarrow building anything.
 pyarrow's own arrays are borrowed: metadata and buffer addresses point at what
-the argument owns, and ``release`` stays NULL.
+the argument owns, and ``release`` stays NULL. An array built in compiled code
+owns its struct instead: it lives in an NRT payload that releases it, and
+boxing hands it to pyarrow.
 """
 
 from __future__ import annotations
@@ -37,16 +39,22 @@ from numba.core.typing.context import BaseContext as TypingContext
 
 import pyarrow as pa
 
-from ._utils import _arrow_type_to_nb_type, get_pyarrow_cpp_func
+from ._utils import (
+    MEMINFO, _arrow_type_to_nb_type, get_pyarrow_cpp_func, int64_t, nrt_dtor)
 
 
 class PyArrowArrayType(nbt.Type):
-    def __init__(self, type: pa.DataType, nullable: bool = True) -> None:
+    def __init__(self, type: pa.DataType, nullable: bool = True,
+                 owned: bool = False) -> None:
         self.arrow_type = type
         # decides whether the null test is emitted at all, so it is part of the
         # type; producers that cannot say cheaply leave it True and pay the test
         self.nullable = nullable
-        super().__init__(name=f"PyArrowArray({type})")
+        # a built array: its C struct lives in an NRT payload, NRT releases it,
+        # and boxing hands the struct to pyarrow
+        self.owned = owned
+        name = f"PyArrowArray({type}{', built' if owned else ''})"
+        super().__init__(name=name)
 
     @property
     def numba_type(self) -> nbt.Type:
@@ -58,9 +66,10 @@ class PyArrowArrayType(nbt.Type):
 
 
 @functools.cache
-def _array_type(arrow_type: pa.DataType, nullable: bool = True) -> PyArrowArrayType:
-    """One Numba type per (Arrow type, nullability)."""
-    return PyArrowArrayType(arrow_type, nullable)
+def _array_type(arrow_type: pa.DataType, nullable: bool = True,
+                owned: bool = False) -> PyArrowArrayType:
+    """One Numba type per (Arrow type, nullability, ownership)."""
+    return PyArrowArrayType(arrow_type, nullable, owned)
 
 
 @nbext.typeof_impl.register(pa.Array)
@@ -96,13 +105,44 @@ _ARRAY_FIELDS = (
     ("release_cb", nbt.CPointer(nbt.uint8)),
     ("private_data", nbt.CPointer(nbt.uint8)),
 )
+_RELEASE_FIELD = [name for name, _ in _ARRAY_FIELDS].index("release_cb")
 
 
 @nbext.register_model(PyArrowArrayType)
 class ArrayModel(nbext.models.StructModel):
     def __init__(self, dmm: DataModelManager, fe_type: PyArrowArrayType) -> None:
-        # the C struct, by value: unboxing fills it in place
-        super().__init__(dmm, fe_type, list(_ARRAY_FIELDS))
+        # the C struct, by value: unboxing fills it in place. A built
+        # array's own struct is in its NRT payload (see ``owned``); these
+        # fields copy it.
+        members = list(_ARRAY_FIELDS)
+        if fe_type.owned:
+            members.append(("meminfo", MEMINFO))
+        super().__init__(dmm, fe_type, members)
+
+
+def _release_ll(builder: ir.IRBuilder, struct_ptr: ir.Value) -> None:
+    """Release the buffers a struct at *struct_ptr* owns, if any."""
+    fn = get_pyarrow_cpp_func(builder, "PyArrow_ReleaseArray")
+    builder.call(fn, [builder.bitcast(struct_ptr, cgutils.voidptr_t)])
+
+
+def _array_dtor(module: ir.Module) -> ir.Function:
+    """The destructor of a built array's payload: release, unless boxed."""
+    return nrt_dtor(module, "_pyarrow_numba_array_dtor", _release_ll)
+
+
+def _call_ll(c: PythonAPI, func: object, addr: ir.Value, dtype: pa.DataType,
+             *objs: ir.Value) -> ir.Value:
+    """Call ``func(*objs, addr, dtype)``; returns the result (NULL on error)."""
+    addr_obj = c.pyapi.long_from_unsigned_int(
+        c.builder.ptrtoint(addr, cgutils.intp_t))
+    fn_obj = c.pyapi.unserialize(c.pyapi.serialize_object(func))
+    dtype_obj = c.pyapi.unserialize(c.pyapi.serialize_object(dtype))
+    ret = c.pyapi.call_function_objargs(fn_obj, (*objs, addr_obj, dtype_obj))
+    c.pyapi.decref(fn_obj)
+    c.pyapi.decref(dtype_obj)
+    c.pyapi.decref(addr_obj)
+    return ret
 
 
 def _export_into_ll(c: PythonAPI, obj: ir.Value, addr: ir.Value,
@@ -164,8 +204,8 @@ def box_array(typ: PyArrowArrayType, val: ir.Value, c: PythonAPI) -> ir.Value:
 
     Only structs created inside compiled code (a builder's ``finish()``) may be
     boxed. An array that came from an *argument* has no owned struct: pyarrow's
-    import would keep pointing at the argument, and unboxing's cleanup releases
-    the buffers the returned array still reads.
+    import would keep pointing at the argument's buffers, which do not outlive
+    the call.
 
     Parameters
     ----------
@@ -176,7 +216,29 @@ def box_array(typ: PyArrowArrayType, val: ir.Value, c: PythonAPI) -> ir.Value:
     c : PythonAPI
         Numba's boxing and unboxing helpers.
     """
-    raise NotImplementedError(
-        "cannot return an Arrow array argument from compiled code: its "
-        "buffers are released when the call returns; build a new array "
-        "instead")
+    if not typ.owned:
+        raise NotImplementedError(
+            "cannot return an Arrow array argument from compiled code: its "
+            "buffers are released when the call returns; build a new array "
+            "instead")
+    c_array = c.context.make_helper(c.builder, typ, value=val)
+    payload = c.context.nrt.meminfo_data(c.builder, c_array.meminfo)
+    ret_ptr = cgutils.alloca_once_value(c.builder, c.pyapi.get_null_object())
+    # the first boxing moves the struct to pyarrow, which clears its release
+    release = c.builder.load(c.builder.gep(
+        c.builder.bitcast(payload, cgutils.voidptr_t.as_pointer()),
+        [int64_t(_RELEASE_FIELD)]))
+    with c.builder.if_else(cgutils.is_null(c.builder, release),
+                           likely=False) as (moved, owned):
+        with moved:
+            c.pyapi.err_set_string(
+                "PyExc_RuntimeError",
+                "a built Arrow array can be returned to Python only once")
+        with owned:
+            c.builder.store(
+                _call_ll(c, pa.Array._import_from_c, payload, typ.arrow_type),
+                ret_ptr)
+    ret = c.builder.load(ret_ptr)
+    # the struct now belongs to pyarrow: drop this array's native reference
+    c.context.nrt.decref(c.builder, typ, val)
+    return ret

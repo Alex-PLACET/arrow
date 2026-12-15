@@ -25,6 +25,46 @@
 
 extern "C" {
 
+// A growable buffer from the Arrow memory pool. Compiled code reads data and
+// capacity directly; every call below keeps them in step with the buffer.
+struct PyArrow_PoolBuffer {
+  uint8_t* data;
+  int64_t capacity;  // in bytes
+  void* buffer;      // the arrow::ResizableBuffer, owned
+};
+using PyArrow_PoolBufferPtr = PyArrow_PoolBuffer*;
+
+// On error these set a Python exception and report it: a null pointer from
+// PyArrow_AllocatePoolBuffer, a negative status from the others. The
+// exceptions go through the C API that importing pyarrow.lib initializes.
+ARROW_PYTHON_EXPORT
+PyArrow_PoolBufferPtr PyArrow_AllocatePoolBuffer(int64_t size);
+
+// Reserve additional capacity for the pool buffer. Returns 0 on success, negative on
+// error.
+ARROW_PYTHON_EXPORT
+int32_t PyArrow_PoolBufferReserve(PyArrow_PoolBufferPtr buf, int64_t capacity);
+
+// Resize the pool buffer to exactly the given size. Returns 0 on success, negative on
+// error.
+ARROW_PYTHON_EXPORT
+int32_t PyArrow_PoolBufferResizeExactly(PyArrow_PoolBufferPtr buf, int64_t size);
+
+// Destroy the pool buffer, releasing its memory.
+ARROW_PYTHON_EXPORT
+void PyArrow_PoolBufferDestroy(PyArrow_PoolBufferPtr buf);
+
+// Takes the buffers in every case, error or not. Validates the array against
+// its type and length (buffer sizes, not each value) before exporting it.
+ARROW_PYTHON_EXPORT
+int32_t PyArrow_MakeAndExportArray(int32_t type_id, int64_t length, int64_t null_count,
+                                   int32_t num_buffers, PyArrow_PoolBufferPtr* buffers,
+                                   ArrowArray* out);
+
+// Release the exported array, freeing its resources.
+ARROW_PYTHON_EXPORT
+void PyArrow_ReleaseArray(ArrowArray* array);
+
 // Fast boundary for a pa.Array: fills *out* with the array's metadata and
 // *buffers* with its buffer addresses (a shared zero word where Arrow has
 // none), and leaves ``release`` null. The buffers belong to *obj*, which the
