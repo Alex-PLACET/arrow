@@ -149,10 +149,10 @@ def _export_into_ll(c: PythonAPI, obj: ir.Value, addr: ir.Value,
                     array_type: PyArrowArrayType, is_error_ptr: ir.Value) -> None:
     """Borrow *obj*'s struct into *addr*; flag an error.
 
-    pyarrow's own array is borrowed with one C call: metadata plus buffer
-    addresses, no per-argument Python helper, dtype or address boxing, and
-    ``release`` stays NULL because the buffers belong to the argument, which
-    outlives the call.
+    pyarrow's own array (or a one-chunk column, or a Table's first column) is
+    borrowed with one C call: metadata plus buffer addresses, no per-argument
+    Python helper, dtype or address boxing, and ``release`` stays NULL because
+    the buffers belong to the argument, which outlives the call.
     """
     builder = c.builder
     dtype = array_type.arrow_type
@@ -171,6 +171,32 @@ def _export_into_ll(c: PythonAPI, obj: ir.Value, addr: ir.Value,
     with builder.if_then(builder.icmp_signed("<", ret, ret.type(0)),
                          likely=False):
         builder.store(cgutils.true_bit, is_error_ptr)
+
+
+def _unbox_children_ll(c: PythonAPI, typ: nbt.Type, obj: ir.Value,
+                       array_types: tuple[PyArrowArrayType, ...]
+                       ) -> tuple[type, ir.Value]:
+    """Borrow every ``obj.column(k)`` into the struct.
+
+    Used for a ``RecordBatch``'s columns (``column``), whose count and types
+    are part of the type: one Python call per child, one export each. The
+    first element of the result is the struct proxy, the second the error
+    flag.
+    """
+    is_error_ptr = cgutils.alloca_once_value(c.builder, cgutils.false_bit)
+    model = cgutils.create_struct_proxy(typ)(c.context, c.builder)
+    base = model._getpointer()
+
+    for k, array_type in enumerate(array_types):
+        index = c.pyapi.long_from_unsigned_int(ir.Constant(cgutils.intp_t, k))
+        child = c.pyapi.call_method(obj, "column", (index,))
+        c.pyapi.decref(index)
+        _export_into_ll(c, child, cgutils.gep(c.builder, base, 0, 0, k),
+                        array_type, is_error_ptr)
+        c.pyapi.decref(child)
+
+    # borrowed columns: release stays NULL, nothing to clean up
+    return model, c.builder.load(is_error_ptr)
 
 
 @nbext.unbox(PyArrowArrayType)

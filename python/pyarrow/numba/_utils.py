@@ -169,6 +169,14 @@ pyarrow_cpp_funcs = {
         [cgutils.voidptr_t, cgutils.int32_t, cgutils.voidptr_t,
          cgutils.voidptr_t],
     ),
+    # PyObject*, n_buffers, out_chunks, out_starts, out_n, out_length
+    'PyArrow_BorrowChunks': ir.FunctionType(
+        cgutils.int32_t,
+        [cgutils.voidptr_t, cgutils.int32_t, cgutils.voidptr_t,
+         cgutils.voidptr_t, cgutils.voidptr_t, cgutils.voidptr_t],
+    ),
+    'PyArrow_FreeBorrowedChunks': ir.FunctionType(
+        ir.VoidType(), [cgutils.voidptr_t]),
 }
 
 
