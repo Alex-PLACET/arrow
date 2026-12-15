@@ -39,12 +39,28 @@ from numba.core.typing.templates import (
 
 import pyarrow as pa
 
-from ._utils import MEMINFO, ArrowValueType, int64_t
+from ._utils import MEMINFO, ArrowValueType, _is_var_width, int64_t
 from .array import _array_type
 from .poolbuffer import BUFFER_STATE
 
 # a buffer's slot in BUILDER_STATE, in Arrow buffer order
 VALIDITY, OFFSETS, VALUES = range(3)
+
+
+def _data_buffer_type(arrow_type: pa.DataType) -> pa.DataType:
+    """What a builder appends into: raw bytes for var-width types.
+
+    ``pa.string().byte_width`` raises ``ValueError``, so the payload buffer of
+    a var-width builder is typed ``uint8``.
+    """
+    return pa.uint8() if _is_var_width(arrow_type) else arrow_type
+
+
+def _offsets_type(arrow_type: pa.DataType) -> pa.DataType:
+    """``int64`` offsets for the ``large_*`` types, ``int32`` otherwise."""
+    return (pa.int64()
+            if arrow_type in (pa.large_string(), pa.large_binary())
+            else pa.int32())
 
 
 class ArrayBuilder:
@@ -68,6 +84,10 @@ UInt64Builder = _builder_class("UInt64Builder", pa.uint64())
 Float32Builder = _builder_class("Float32Builder", pa.float32())
 Float64Builder = _builder_class("Float64Builder", pa.float64())
 BoolBuilder = _builder_class("BoolBuilder", pa.bool_())
+StringBuilder = _builder_class("StringBuilder", pa.string())
+LargeStringBuilder = _builder_class("LargeStringBuilder", pa.large_string())
+BinaryBuilder = _builder_class("BinaryBuilder", pa.binary())
+LargeBinaryBuilder = _builder_class("LargeBinaryBuilder", pa.large_binary())
 
 
 class ArrayBuilderType(ArrowValueType):
@@ -75,9 +95,12 @@ class ArrayBuilderType(ArrowValueType):
     def __init__(self, value_type: pa.DataType):
         super().__init__(value_type, f'ArrayBuilderType({value_type})')
         # slot -> Arrow type of its items, one entry per buffer the type
-        # actually has. BUILDER_STATE always has three slots, so the payload
-        # layout does not depend on it.
-        self.buffers = {VALIDITY: pa.bool_(), VALUES: value_type}
+        # actually has (a fixed-width builder has no offsets). BUILDER_STATE
+        # always has three slots, so the payload layout does not depend on it.
+        self.buffers = {VALIDITY: pa.bool_()}
+        if _is_var_width(value_type):
+            self.buffers[OFFSETS] = _offsets_type(value_type)
+        self.buffers[VALUES] = _data_buffer_type(value_type)
         self.array_type = _array_type(value_type, True, owned=True)
 
 

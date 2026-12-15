@@ -43,6 +43,9 @@ def _arrow_type_to_nb_type(ty: pa.DataType) -> nbt.Type:
         return nbt.float32
     if pa.types.is_float64(ty):
         return nbt.float64
+    if _is_var_width(ty):
+        # element reads go through StringViewType, there is no scalar type
+        return nbt.uint8
     if pa.types.is_boolean(ty):
         return nbt.boolean
     raise TypeError(f'Unsupported PyArrow type {ty}')

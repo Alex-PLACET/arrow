@@ -24,7 +24,7 @@ it imports numba and ``pyarrow.numba``.
 import numpy as np
 from numba import njit
 
-from pyarrow.numba import is_valid
+from pyarrow.numba import is_valid, string_len
 
 
 @njit
@@ -63,4 +63,17 @@ def valid_flags(a):
     out = np.zeros(len(a), np.bool_)
     for i in range(len(a)):
         out[i] = is_valid(a, i)
+    return out
+
+
+@njit
+def sizes(a):
+    """Byte length per element, -1 for a null (a string column)."""
+    out = np.zeros(len(a), np.int64)
+    for i in range(len(a)):
+        valid = is_valid(a, i)
+        if valid:
+            out[i] = string_len(a[i])
+        else:
+            out[i] = -1
     return out

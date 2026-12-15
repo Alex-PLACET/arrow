@@ -248,3 +248,31 @@ def get_byte_capacity(builder: ir.IRBuilder, item_type: pa.DataType,
         return builder.udiv(builder.add(item_capacity, item_capacity.type(7)),
                             item_capacity.type(8))
     return builder.mul(item_capacity, item_capacity.type(item_type.byte_width))
+
+
+def append_bytes_ll(context: BaseContext, builder: ir.IRBuilder,
+                    state: ir.Value, source: ir.Value, nbytes: ir.Value) -> None:
+    """Copy *nbytes* from *source* in one capacity check and one memcpy.
+
+    Parameters
+    ----------
+    context : BaseContext
+        Numba target context.
+    builder : ir.IRBuilder
+        LLVM IR builder at the insertion point.
+    state : ir.Value
+        Pointer to the state of a ``uint8`` buffer.
+    source : ir.Value
+        First byte to copy.
+    nbytes : ir.Value
+        Number of bytes to copy.
+    """
+    index = builder.load(cgutils.gep(builder, state, 0, SIZE))
+    needed = builder.add(index, nbytes)
+    _make_room_ll(context, builder, pa.uint8(), state, needed)
+
+    data = builder.load(cgutils.gep(builder, state, 0, DATA))
+    destination = builder.gep(builder.bitcast(data, ir.IntType(8).as_pointer()),
+                              [index])
+    cgutils.raw_memcpy(builder, destination, source, nbytes, 1)
+    builder.store(needed, cgutils.gep(builder, state, 0, SIZE))

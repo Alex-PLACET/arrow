@@ -25,8 +25,10 @@ import pyarrow as pa
 
 nb = pytest.importorskip("numba")
 
+from numba.core.errors import TypingError  # noqa: E402
+
 import pyarrow.numba as apn  # noqa: E402
-from pyarrow.numba import is_valid  # noqa: E402
+from pyarrow.numba import is_valid, string_len  # noqa: E402
 
 # the most memory a thousand builder calls may retain
 LEAK_LIMIT = 1 << 16
@@ -56,6 +58,31 @@ def test_many_builds_do_not_leak_pool_memory():
 
     assert build(4).to_pylist() == [0.0, 0.5, 1.0, 1.5]   # warm up
     assert _grown(build, 16) < LEAK_LIMIT
+
+
+@pytest.mark.parametrize("builder_name,pa_type,expected", [
+    ("StringBuilder", pa.string(), ["ab", None, "", "cde"]),
+    ("LargeStringBuilder", pa.large_string(), ["ab", None, "", "cde"]),
+    ("BinaryBuilder", pa.binary(), [b"ab", None, b"", b"cde"]),
+    ("LargeBinaryBuilder", pa.large_binary(), [b"ab", None, b"", b"cde"]),
+])
+def test_var_width_builders(builder_name, pa_type, expected):
+    builder_cls = getattr(apn, builder_name)
+
+    @nb.njit
+    def build():
+        b = builder_cls()
+        b.append(b"ab")
+        b.append(None)
+        b.append(b"")
+        b.append(b"cde")
+        return b.finish()
+
+    out = build()
+    assert out.type == pa_type
+    assert out.to_pylist() == expected    # pyarrow decodes bytes to str
+    assert out.null_count == 1
+    out.validate(full=True)
 
 
 @pytest.mark.parametrize("builder_name,pa_type,values", [
@@ -125,6 +152,102 @@ def test_bool_builder_crosses_a_byte():
     # nulls every third (i % 3 == 1), value is i % 2 == 0
     assert out.to_pylist() == [True, None, True, False, None, False, True,
                                None, True, False]
+
+
+def test_string_builder_appends_from_a_view():
+    source = pa.array([b"abc", None, b"de"], type=pa.string())
+
+    @nb.njit
+    def copy_valid(a):
+        b = apn.StringBuilder()
+        for i in range(len(a)):
+            v = a[i]
+            if v.valid:
+                b.append(v)
+            else:
+                b.append(None)
+        return b.finish()
+
+    out = copy_valid(source)
+    assert out.to_pylist() == ["abc", None, "de"]
+    out.validate(full=True)
+
+
+def test_string_builder_copies_long_and_sliced_views():
+    """One append can outgrow the buffer, and a slice starts mid-buffer."""
+    source = pa.array([b"x" * 100, b"y", b"z" * 300], type=pa.string())[1:]
+
+    @nb.njit
+    def copy(a):
+        b = apn.StringBuilder()
+        for i in range(len(a)):
+            b.append(a[i])
+        return b.finish()
+
+    out = copy(source)
+    assert out.to_pylist() == ["y", "z" * 300]
+    out.validate(full=True)
+
+
+@pytest.mark.parametrize("builder_name,pa_type,expected", [
+    ("StringBuilder", pa.string(), ["ab", None, "c"]),
+    ("BinaryBuilder", pa.binary(), [b"ab", None, b"c"]),
+])
+def test_var_width_builder_appends_null_views_as_nulls(builder_name, pa_type,
+                                                       expected):
+    """A null view is a null, not an empty value."""
+    builder_cls = getattr(apn, builder_name)
+    source = pa.array([b"ab", None, b"c"], type=pa_type)
+
+    @nb.njit
+    def copy(a):
+        b = builder_cls()
+        for i in range(len(a)):
+            b.append(a[i])          # no .valid check on purpose
+        return b.finish()
+
+    out = copy(source)
+    assert out.null_count == 1
+    assert out.to_pylist() == expected
+    out.validate(full=True)
+
+
+def test_string_builder_reserve_then_append():
+    @nb.njit
+    def build(n):
+        b = apn.StringBuilder()
+        b.reserve(n)
+        for _ in range(n):
+            b.append(b"xy")
+        return b.finish()
+
+    assert build(5).to_pylist() == ["xy"] * 5
+
+
+@pytest.mark.parametrize("builder_name", ["StringBuilder",
+                                          "LargeStringBuilder",
+                                          "BinaryBuilder",
+                                          "LargeBinaryBuilder"])
+@pytest.mark.parametrize("n", [0, 4])
+def test_var_width_offsets(builder_name, n):
+    """One extra offset, seeded once: a second seed would shift them all."""
+    builder_cls = getattr(apn, builder_name)
+    is_binary = builder_name.endswith("BinaryBuilder")
+
+    @nb.njit
+    def build(count):
+        b = builder_cls()
+        for _ in range(count):
+            b.append(b"xy")
+        return b.finish()
+
+    out = build(n)
+    offsets = out.buffers()[1]
+    width = 8 if "Large" in builder_name else 4
+    assert len(offsets) == width * (n + 1)
+    assert offsets.to_pybytes()[:width] == b"\x00" * width
+    assert out.to_pylist() == ([b"xy"] * n if is_binary else ["xy"] * n)
+    out.validate(full=True)
 
 
 def test_unfinished_builder_frees_its_buffers():
@@ -205,6 +328,19 @@ def test_builder_refuses_use_after_finish_reserve():
 
     with pytest.raises(RuntimeError, match="after finish"):
         reserve_after()
+
+
+def test_builder_refuses_append_bytes_after_finish():
+    @nb.njit
+    def append_after():
+        b = apn.StringBuilder()
+        b.append(b"x")
+        b.finish()
+        b.append(b"y")
+        return 0
+
+    with pytest.raises(RuntimeError, match="after finish"):
+        append_after()
 
 
 def test_reserve_failure_is_an_arrow_error():
@@ -313,6 +449,15 @@ def test_built_array_is_readable_in_compiled_code():
 
     assert read_built() == (3, 1, True, True)
 
+    @nb.njit
+    def string_len_of_built():
+        b = apn.StringBuilder()
+        b.append(b"ab")
+        a = b.finish()
+        return string_len(a[0])
+
+    assert string_len_of_built() == 2
+
 
 def test_built_array_passes_through_compiled_calls():
     @nb.njit
@@ -339,6 +484,17 @@ def test_built_array_can_be_returned_once():
 
     with pytest.raises((SystemError, pa.ArrowInvalid)):
         twice()
+
+
+def test_var_width_append_rejects_other_values():
+    @nb.njit
+    def append_int():
+        b = apn.StringBuilder()
+        b.append(1)
+        return b.finish()
+
+    with pytest.raises(TypingError):
+        append_int()
 
 
 def test_built_array_is_returned_once():

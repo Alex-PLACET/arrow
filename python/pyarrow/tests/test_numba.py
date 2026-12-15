@@ -31,6 +31,7 @@ from numba.core.errors import TypingError  # noqa: E402
 from pyarrow.numba import _register, is_valid  # noqa: E402
 from pyarrow.tests.numba_util import (  # noqa: E402
     at,
+    sizes,
     sum_and_nulls,
     total,
     valid_at,
@@ -48,6 +49,7 @@ def test_doc_example_reads_a_pyarrow_array():
 INDEX_TYPES = {
     "int64": ([10, None, 30], [10, None, 30], pa.int64()),
     "bool": ([True, None, False], [True, None, False], pa.bool_()),
+    "string": (["ab", None, "c"], [b"ab", None, b"c"], pa.string()),
 }
 
 
@@ -190,6 +192,25 @@ def test_unsupported_scalar_types_raise_at_typing(scalar):
         ident(scalar)
 
 
+@pytest.mark.parametrize("pa_type,payloads", [
+    (pa.string(), [b"abc", None, b"", b"de"]),
+    (pa.large_string(), [b"abc", None, b"", b"de"]),
+    (pa.binary(), [b"abc", None, b"", b"de"]),
+    (pa.large_binary(), [b"abc", None, b"", b"de"]),
+    (pa.binary(3), [b"abc", None, b"xyz", b"def"]),
+], ids=["string", "large_string", "binary", "large_binary",
+        "fixed_size_binary"])
+@pytest.mark.parametrize("offset", [0, 1])
+def test_string_types_read_views(pa_type, payloads, offset):
+    view = pa.array(payloads, type=pa_type).slice(offset)
+    expected = payloads[offset:]
+
+    assert sizes(view).tolist() == [-1 if p is None else len(p) for p in expected]
+    assert valid_flags(view).tolist() == [p is not None for p in expected]
+    # a returned element boxes as bytes, and a null one as None
+    assert [at(view, i) for i in range(len(expected))] == expected
+
+
 BOOLEANS = [True, False, True, True, False, False, True, False,
             None, True, False, None, True, True, False, True, False]
 
@@ -246,6 +267,24 @@ def test_boolean_read_empty():
     view = pa.array([], type=pa.bool_())
     assert len(view) == 0
     assert sum_and_nulls(view) == (0, 0)
+
+
+@pytest.mark.parametrize("pa_type", [pa.string(), pa.binary(),
+                                     pa.binary(3)],
+                         ids=["string", "binary", "fixed_size_binary"])
+def test_string_view_carries_validity(pa_type):
+    payloads = ([b"abc", None, b"", b"de"] if not pa.types.is_fixed_size_binary(
+        pa_type) else [b"abc", None, b"xyz", b"def"])
+    view = pa.array(payloads, type=pa_type).slice(1)
+
+    @nb.njit
+    def flags(a):
+        out = np.zeros(len(a), np.bool_)
+        for i in range(len(a)):
+            out[i] = a[i].valid
+        return out
+
+    assert flags(view).tolist() == [p is not None for p in payloads[1:]]
 
 
 @pytest.mark.parametrize("null_count", [0, -1], ids=["known_dense", "unknown"])

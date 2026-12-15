@@ -45,6 +45,8 @@ Arrow type             ``a[i]`` in ``@njit``
 int8 .. int64          ``Optional[int]``
 uint8 .. uint64        ``Optional[int]``
 float32, float64       ``Optional[float]``
+string, binary,        ``StringView``: ``string_len(v)``, ``v.valid``,
+fixed_size_binary      boxes to bytes
 bool                   ``Optional[bool]``, read from the bit-packed buffer
 =====================  =================================================
 
@@ -66,16 +68,21 @@ Limits
 * Returning an array *argument* raises ``NotImplementedError`` at compile
   time: its buffers are released when the call returns. Return a built array
   instead.
-* An array argument borrows the caller's buffers for the duration of the
-  call only. Keeping one past the call, in a ``numba.typed.List``, a typed
-  ``Dict`` or a jitclass, leaves it pointing at released memory: a later read
-  returns garbage or crashes. Keep the values themselves, or build an array.
+* A ``StringView`` carries its own validity as ``v.valid``: a null element
+  still yields a view, so nothing silently reads a null's offsets.
+* An array argument, and every ``StringView`` read from one, borrows the
+  caller's buffers for the duration of the call only. Keeping one past the
+  call, in a ``numba.typed.List``, a typed ``Dict`` or a jitclass, leaves it
+  pointing at released memory: a later read returns garbage or crashes. Keep
+  the values themselves, or build an array.
 
 Building
 --------
-One builder per supported type: ``Int8Builder`` … ``UInt64Builder``,
-``Float32Builder``, ``Float64Builder`` and ``BoolBuilder``. ``append(value)``
-appends a value, ``append(None)`` a null, and ``reserve(n)`` preallocates.
+One builder per supported type: the eleven scalar builders plus
+``StringBuilder``/``LargeStringBuilder``/``BinaryBuilder``/``LargeBinaryBuilder``.
+A var-width builder keeps ``[validity, offsets, data]`` and copies each value
+with one memcpy. ``append(value)`` appends a value, ``append(None)`` a null,
+and ``reserve(n)`` preallocates.
 
 Builders and built arrays are reference-counted by Numba's runtime: an
 unfinished builder, or a built array that is not returned, is freed with its
@@ -99,8 +106,9 @@ A built array can be returned to Python once.
 from __future__ import annotations
 
 from . import datatype, scalar  # noqa: F401  (registers their types)
-from .array_access import is_valid
+from .array_access import is_valid, string_len
 from .builder import (
+    BinaryBuilder,
     BoolBuilder,
     Float32Builder,
     Float64Builder,
@@ -108,6 +116,9 @@ from .builder import (
     Int16Builder,
     Int32Builder,
     Int64Builder,
+    LargeBinaryBuilder,
+    LargeStringBuilder,
+    StringBuilder,
     UInt8Builder,
     UInt16Builder,
     UInt32Builder,
@@ -115,6 +126,7 @@ from .builder import (
 )
 
 __all__ = [
+    "BinaryBuilder",
     "BoolBuilder",
     "Float32Builder",
     "Float64Builder",
@@ -122,11 +134,15 @@ __all__ = [
     "Int16Builder",
     "Int32Builder",
     "Int64Builder",
+    "LargeBinaryBuilder",
+    "LargeStringBuilder",
+    "StringBuilder",
     "UInt8Builder",
     "UInt16Builder",
     "UInt32Builder",
     "UInt64Builder",
     "is_valid",
+    "string_len",
 ]
 
 

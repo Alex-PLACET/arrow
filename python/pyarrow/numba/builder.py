@@ -32,11 +32,12 @@ from numba import types as nbt
 from numba.core import cgutils
 from numba.core.base import BaseContext
 from numba.core.typing.context import BaseContext as TypingContext
-from numba.core.typing.templates import Signature
+from numba.core.typing.templates import Signature, signature
 
 from ._utils import (
     MEMINFO,
     _arrow_type_to_nb_type,
+    _is_var_width,
     _return_arrow_error_ll,
     get_pyarrow_cpp_func,
     int64_t,
@@ -44,14 +45,17 @@ from ._utils import (
     nrt_dtor,
 )
 from .array import _ARRAY_FIELDS, _array_dtor, _array_type
+from .array_access import StringViewType, string_view_data
 from .builder_types import (  # noqa: F401  (the package's public builder face)
     BUILDER_STATE,
+    OFFSETS,
     VALIDITY,
     VALUES,
     ArrayBuilder,
     ArrayBuilderAttribute,
     ArrayBuilderModel,
     ArrayBuilderType,
+    BinaryBuilder,
     BoolBuilder,
     Float32Builder,
     Float64Builder,
@@ -59,16 +63,22 @@ from .builder_types import (  # noqa: F401  (the package's public builder face)
     Int16Builder,
     Int32Builder,
     Int64Builder,
+    LargeBinaryBuilder,
+    LargeStringBuilder,
+    StringBuilder,
     UInt8Builder,
     UInt16Builder,
     UInt32Builder,
     UInt64Builder,
     _builder_typer,
+    _data_buffer_type,
+    _offsets_type,
 )
 from .poolbuffer import (
     FINISHED,
     POOL,
     SIZE,
+    append_bytes_ll,
     append_ll,
     finish_ll,
     grow_ll,
@@ -111,13 +121,21 @@ def builder_ctor(context: BaseContext, builder: ir.IRBuilder,
     meminfo, state = nrt_alloc_ll(context, builder, BUILDER_STATE,
                                   _builder_dtor(builder.module))
     for k, arrow_type in typ.buffers.items():
+        # room for the leading zero offset, so seeding it cannot fail
+        initial = arrow_type.byte_width if k == OFFSETS else 0
         fn = get_pyarrow_cpp_func(builder, 'PyArrow_AllocatePoolBuffer')
-        pool = builder.call(fn, [int64_t(0)])
+        pool = builder.call(fn, [int64_t(initial)])
         with builder.if_then(cgutils.is_null(builder, pool)):
             # destroys the pools made so far
             context.nrt.decref(builder, MEMINFO, meminfo)
             _return_arrow_error_ll(context, builder)
         init_ll(builder, arrow_type, _slot_ll(builder, state, k), pool)
+
+    if OFFSETS in typ.buffers:
+        # the leading offset, seeded once: every later entry follows the size
+        offsets = typ.buffers[OFFSETS]
+        zero = ir.Constant(context.get_value_type(_arrow_type_to_nb_type(offsets)), 0)
+        append_ll(context, builder, offsets, _slot_ll(builder, state, OFFSETS), zero)
 
     out = cgutils.create_struct_proxy(typ)(context, builder)
     out.meminfo = meminfo
@@ -152,7 +170,32 @@ def _appender(k: int) -> Callable[..., object]:
 
 
 _append_validity = _appender(VALIDITY)
+_append_offset = _appender(OFFSETS)
 _append_value = _appender(VALUES)
+
+
+@nbext.intrinsic
+def _values_size(typingctx: TypingContext, array_builder: nbt.Type) -> object:
+    """Items appended to the values buffer: bytes, for a var-width builder."""
+    def codegen(context, builder, sig, args):
+        state = _state_ll(context, builder, sig.args[0], args[0])
+        return builder.load(cgutils.gep(builder, _slot_ll(builder, state, VALUES),
+                                        0, SIZE))
+
+    return nbt.int64(array_builder), codegen
+
+
+@nbext.intrinsic
+def _append_value_bytes(typingctx: TypingContext, array_builder: nbt.Type,
+                        source: nbt.Type, nbytes: nbt.Type) -> object:
+    """Copy *nbytes* from *source* into a var-width builder's values buffer."""
+    def codegen(context, builder, sig, args):
+        state = _state_ll(context, builder, sig.args[0], args[0])
+        append_bytes_ll(context, builder, _slot_ll(builder, state, VALUES),
+                        args[1], args[2])
+        return context.get_dummy_value()
+
+    return nbt.none(array_builder, nbt.voidptr, nbt.int64), codegen
 
 
 @nbext.intrinsic
@@ -201,6 +244,25 @@ def builder_increment_null_count(typingctx: TypingContext,
     return sig, codegen
 
 
+@nbext.intrinsic
+def bytes_data(typingctx: TypingContext, value_type: nbt.Type) -> object:
+    """The first byte of a ``bytes`` value.
+
+    Parameters
+    ----------
+    typingctx : TypingContext
+        Numba typing context.
+    value_type : nbt.Type
+        Numba type of the value.
+    """
+
+    def codegen(context, builder, signature, args):
+        value = context.make_helper(builder, value_type, value=args[0])
+        return builder.bitcast(value.data, ir.IntType(8).as_pointer())
+
+    return signature(nbt.voidptr, value_type), codegen
+
+
 @nbext.overload_method(ArrayBuilderType, 'append', inline="always")
 def builder_append(builder, value):
     """
@@ -213,6 +275,34 @@ def builder_append(builder, value):
     value : nbt.Type
         The value to append.
     """
+    if _is_var_width(builder.arrow_type):
+        if value == nbt.none:
+            def append_null(builder, value):
+                _append_validity(builder, False)
+                _append_offset(builder, _values_size(builder))
+                builder_increment_null_count(builder, True)
+            return append_null
+
+        if isinstance(value, nbt.Bytes):
+            def append_bytes(builder, value):
+                _append_value_bytes(builder, bytes_data(value), len(value))
+                _append_validity(builder, True)
+                _append_offset(builder, _values_size(builder))
+            return append_bytes
+
+        if isinstance(value, StringViewType):
+            def append_view(builder, value):
+                if value.valid:
+                    _append_value_bytes(builder, string_view_data(value),
+                                        value.end - value.start)
+                else:
+                    builder_increment_null_count(builder, True)
+                _append_validity(builder, value.valid)
+                _append_offset(builder, _values_size(builder))
+            return append_view
+
+        return
+
     if value == nbt.none:
         # the data buffer still needs a placeholder of its own type
         element = builder.numba_type

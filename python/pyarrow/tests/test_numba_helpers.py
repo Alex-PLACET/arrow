@@ -26,7 +26,7 @@ import pyarrow as pa
 
 pytest.importorskip("numba")
 
-from pyarrow.numba import _register, is_valid  # noqa: E402
+from pyarrow.numba import _register, is_valid, string_len  # noqa: E402
 from pyarrow.numba._utils import (  # noqa: E402
     _arrow_type_to_nb_type,
     _is_var_width,
@@ -77,11 +77,23 @@ def test_unsupported_type_mapping_raises():
         _arrow_type_to_nb_type(pa.list_(pa.int64()))
 
 
+def test_builder_buffer_types():
+    from pyarrow.numba.builder import _data_buffer_type, _offsets_type
+
+    assert _data_buffer_type(pa.string()) == pa.uint8()
+    assert _data_buffer_type(pa.int64()) == pa.int64()
+    assert _offsets_type(pa.string()) == pa.int32()
+    assert _offsets_type(pa.large_string()) == pa.int64()
+    assert _offsets_type(pa.large_binary()) == pa.int64()
+
+
 def test_compiled_only_helpers_raise_in_python():
     array = pa.array([1])
-    with pytest.raises(NotImplementedError,
-                       match="only callable from nopython code"):
-        is_valid(array, 0)
+    for call in (lambda: is_valid(array, 0),
+                 lambda: string_len(b"x")):
+        with pytest.raises(NotImplementedError,
+                           match="only callable from nopython code"):
+            call()
 
 
 @pytest.mark.skipif(not pathlib.Path("/proc/self/maps").exists(),
