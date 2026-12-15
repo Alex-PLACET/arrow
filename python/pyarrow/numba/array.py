@@ -20,9 +20,9 @@
 An array is unboxed as the C ``ArrowArray`` struct itself (by value), so the
 compiled code reads a producer's buffers without pyarrow building anything.
 pyarrow's own arrays are borrowed: metadata and buffer addresses point at what
-the argument owns, and ``release`` stays NULL. An array built in compiled code
-owns its struct instead: it lives in an NRT payload that releases it, and
-boxing hands it to pyarrow.
+the argument owns, and ``release`` stays NULL. A generic PyCapsule producer is
+imported by pyarrow and exported into the struct instead, and the unbox
+cleanup calls the release callback the export carries when the call returns.
 """
 
 from __future__ import annotations
@@ -33,12 +33,14 @@ from llvmlite import ir
 from numba import extending as nbext
 from numba import types as nbt
 from numba.core import cgutils
+from numba.core.base import BaseContext
 from numba.core.datamodel.manager import DataModelManager
 from numba.core.pythonapi import PythonAPI
 from numba.core.typing.context import BaseContext as TypingContext
 
 import pyarrow as pa
 
+from ._capsule import dtype_of, take_array_into
 from ._utils import (
     MEMINFO, _arrow_type_to_nb_type, get_pyarrow_cpp_func, int64_t, nrt_dtor)
 
@@ -75,6 +77,24 @@ def _array_type(arrow_type: pa.DataType, nullable: bool = True,
 @nbext.typeof_impl.register(pa.Array)
 def typeof_array(val: object, c: TypingContext) -> PyArrowArrayType:
     return _array_type(val.type, val.null_count != 0)
+
+
+def register_producer(cls: type) -> type:
+    """Let ``@njit`` accept arrays of *cls* via the Arrow PyCapsule interface.
+
+    Call once per producer class before compiling::
+
+        register_producer(polars.Series)
+
+    The type is derived from the producer's own dtype, so a producer of a
+    supported Arrow type needs no further setup.
+    """
+
+    @nbext.typeof_impl.register(cls)
+    def typeof_producer(val, c):
+        return _array_type(dtype_of(val))
+
+    return cls
 
 
 for _field in ("length", "null_count", "offset"):
@@ -145,20 +165,57 @@ def _call_ll(c: PythonAPI, func: object, addr: ir.Value, dtype: pa.DataType,
     return ret
 
 
+def _safe_buffers_ll(context: BaseContext, builder: ir.IRBuilder,
+                     array: type, n_buffers: int, copy: ir.Value) -> None:
+    """Copy the buffer pointers, putting a zero word where Arrow has none.
+
+    A dense array leaves ``buffers[0]`` null. Pointing our copy at zeroed
+    memory makes the per-element bitmap load unconditional; ``null_count``
+    then decides if the bit counts.
+    No validity buffer means no nulls, so ``null_count`` is set to 0 there:
+    a producer may leave it -1 ("not computed"), and the null test would then
+    read bits past the single zero word.
+
+    *copy* is where the pointers go.
+    """
+    ptr_t = context.get_value_type(nbt.uint8).as_pointer()
+    source = array.buffers
+    zero_word = cgutils.alloca_once(builder, ir.IntType(64), zfill=True)
+    zero_ptr = builder.bitcast(zero_word, ptr_t)
+
+    has_source = cgutils.is_not_null(builder, source)
+    with builder.if_then(has_source):
+        for i in range(n_buffers):
+            pointer = builder.load(cgutils.gep(builder, source, i))
+            builder.store(builder.select(cgutils.is_not_null(builder, pointer),
+                                         pointer, zero_ptr),
+                          cgutils.gep(builder, copy, i))
+        bitmap = builder.load(cgutils.gep(builder, source, 0))
+        array.null_count = builder.select(cgutils.is_null(builder, bitmap),
+                                          array.null_count.type(0),
+                                          array.null_count)
+
+    # a failed export leaves no buffers: keep the null pointer, the caller is
+    # raising anyway
+    array.buffers = builder.select(has_source, copy, source)
+
+
 def _export_into_ll(c: PythonAPI, obj: ir.Value, addr: ir.Value,
                     array_type: PyArrowArrayType, is_error_ptr: ir.Value) -> None:
-    """Borrow *obj*'s struct into *addr*; flag an error.
+    """Fill the struct at *addr* from *obj*; flag an error.
 
     pyarrow's own array (or a one-chunk column, or a Table's first column) is
     borrowed with one C call: metadata plus buffer addresses, no per-argument
     Python helper, dtype or address boxing, and ``release`` stays NULL because
-    the buffers belong to the argument, which outlives the call.
+    the buffers belong to the argument, which outlives the call. A producer on
+    the PyCapsule protocols goes through ``take_array_into`` instead, whose
+    struct carries its own release callback.
     """
     builder = c.builder
     dtype = array_type.arrow_type
     n_buffers = dtype.num_buffers
     ptr_t = c.context.get_value_type(nbt.uint8).as_pointer()
-    # the slot the buffer pointers go in
+    # the slot the buffer pointers go in: set by either path below
     copy = cgutils.alloca_once(builder, ptr_t, size=n_buffers)
 
     borrow = get_pyarrow_cpp_func(builder, "PyArrow_BorrowArray")
@@ -171,6 +228,15 @@ def _export_into_ll(c: PythonAPI, obj: ir.Value, addr: ir.Value,
     with builder.if_then(builder.icmp_signed("<", ret, ret.type(0)),
                          likely=False):
         builder.store(cgutils.true_bit, is_error_ptr)
+
+    # 0: not pyarrow's own array (or a multi-chunk column): keep ownership
+    with builder.if_then(builder.icmp_signed("==", ret, ret.type(0))):
+        legacy = _call_ll(c, take_array_into, addr, dtype, obj)
+        with builder.if_then(cgutils.is_null(builder, legacy)):
+            builder.store(cgutils.true_bit, is_error_ptr)
+        c.pyapi.decref(legacy)       # Py_DecRef ignores NULL
+        proxy = c.context.make_helper(builder, array_type, ref=addr)
+        _safe_buffers_ll(c.context, builder, proxy, n_buffers, copy)
 
 
 def _unbox_children_ll(c: PythonAPI, typ: nbt.Type, obj: ir.Value,
@@ -219,8 +285,12 @@ def unbox_array(
     c_array = cgutils.create_struct_proxy(typ)(c.context, c.builder)
     _export_into_ll(c, obj, c_array._getpointer(), typ, is_error_ptr)
 
+    def cleanup():
+        # a borrowed struct has no release callback; this is a no-op
+        _release_ll(c.builder, c_array._getpointer())
+
     return nbext.NativeValue(
-        c_array._getvalue(), is_error=c.builder.load(is_error_ptr)
+        c_array._getvalue(), cleanup=cleanup, is_error=c.builder.load(is_error_ptr)
     )
 
 
@@ -230,8 +300,8 @@ def box_array(typ: PyArrowArrayType, val: ir.Value, c: PythonAPI) -> ir.Value:
 
     Only structs created inside compiled code (a builder's ``finish()``) may be
     boxed. An array that came from an *argument* has no owned struct: pyarrow's
-    import would keep pointing at the argument's buffers, which do not outlive
-    the call.
+    import would keep pointing at the argument, and unboxing's cleanup releases
+    the buffers the returned array still reads.
 
     Parameters
     ----------

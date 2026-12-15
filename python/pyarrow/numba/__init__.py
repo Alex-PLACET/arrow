@@ -103,12 +103,20 @@ and ``len(batch)`` is the row count::
     ...         acc += col[i]
     ...     return acc
 
-A ``Table`` is read as its first column, which keeps its chunks too.
+A ``Table`` is read as its first column, which keeps its chunks too. Anything
+else implementing ``__arrow_c_array__`` or ``__arrow_c_stream__`` is accepted
+once its class is registered, or per call through ``from_any()`` which needs
+no registration::
+
+    >>> from pyarrow.numba import register_producer
+    >>> register_producer(polars.Series)      # doctest: +SKIP
 
 Limits
 ------
 * A ``StringView`` carries its own validity as ``v.valid``: a null element
   still yields a view, so nothing silently reads a null's offsets.
+* A stream yielding more than one chunk raises; ``from_any()`` concatenates,
+  which copies.
 * ``decimal128`` has no 128-bit arithmetic in ``@njit``: the two words are
   exact; cast with ``pyarrow.compute.cast`` first when a double is what you
   want. ``+`` on two ``(high, low)`` pairs concatenates the tuples, it does
@@ -153,6 +161,8 @@ from __future__ import annotations
 
 from . import batch, chunked  # noqa: F401  (registers their types)
 from . import datatype, scalar  # noqa: F401  (registers their types)
+from ._capsule import array_from as from_any
+from .array import register_producer
 from .array_access import is_valid, string_len
 from .builder import (
     BinaryBuilder,
@@ -188,7 +198,9 @@ __all__ = [
     "UInt16Builder",
     "UInt32Builder",
     "UInt64Builder",
+    "from_any",
     "is_valid",
+    "register_producer",
     "string_len",
 ]
 

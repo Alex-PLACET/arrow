@@ -25,8 +25,10 @@ import pytest
 import pyarrow as pa
 
 pytest.importorskip("numba")
+import numpy as np  # noqa: E402  (numba requires numpy)
 
 from pyarrow.numba import _register, is_valid, string_len  # noqa: E402
+from pyarrow.numba._capsule import _dtype_hint  # noqa: E402
 from pyarrow.numba._utils import (  # noqa: E402
     _arrow_type_to_nb_type,
     _is_var_width,
@@ -96,6 +98,25 @@ def test_builder_buffer_types():
     assert _offsets_type(pa.string()) == pa.int32()
     assert _offsets_type(pa.large_string()) == pa.int64()
     assert _offsets_type(pa.large_binary()) == pa.int64()
+
+
+def test_dtype_hint_rejects_what_it_cannot_represent():
+    class Opaque:
+        pass
+
+    class ObjectDtype:
+        dtype = np.dtype(object)
+
+    assert _dtype_hint(Opaque()) is None          # no dtype, no types
+    assert _dtype_hint(pa.array([1, 2])) is None  # pyarrow array: no hint
+    assert _dtype_hint(ObjectDtype()) is None     # an object column says nothing
+
+
+def test_types_attribute_is_a_hint():
+    class WithTypes:
+        types = ("int64",)
+
+    assert _dtype_hint(WithTypes()) == (WithTypes, ("int64",))
 
 
 def test_compiled_only_helpers_raise_in_python():

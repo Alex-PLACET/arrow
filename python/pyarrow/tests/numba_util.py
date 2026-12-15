@@ -24,7 +24,29 @@ it imports numba and ``pyarrow.numba``.
 import numpy as np
 from numba import njit
 
-from pyarrow.numba import is_valid, string_len
+from pyarrow.numba import is_valid, register_producer, string_len
+
+
+@register_producer
+class ArrayProducer:
+    """A foreign producer: hands out a real array's C array capsule."""
+
+    def __init__(self, array):
+        self._array = array
+
+    def __arrow_c_array__(self, requested_schema=None):
+        return self._array.__arrow_c_array__(requested_schema)
+
+
+@register_producer
+class StreamProducer:
+    """A stream-only producer (the polars/duckdb shape)."""
+
+    def __init__(self, source):
+        self._source = source
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        return self._source.__arrow_c_stream__(requested_schema)
 
 
 @njit
@@ -77,3 +99,18 @@ def sizes(a):
         else:
             out[i] = -1
     return out
+
+
+def pandas_series(*args, **kwargs):
+    """A pandas Series, or a skip when it lacks the Arrow PyCapsule interface.
+
+    ``pandas.Series`` implements ``__arrow_c_stream__`` only in recent pandas.
+    """
+    import pytest  # the benchmarks import this module without pytest
+
+    pd = pytest.importorskip("pandas")
+    series = pd.Series(*args, **kwargs)
+    if not hasattr(series, "__arrow_c_stream__"):
+        pytest.skip("this pandas.Series does not implement the Arrow PyCapsule "
+                    "interface")
+    return series

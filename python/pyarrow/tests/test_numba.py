@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Reading Arrow arrays: element types, nulls, layouts."""
+"""Reading Arrow arrays: element types, nulls, producers, layouts."""
 
 import datetime
 from decimal import Decimal
@@ -29,9 +29,16 @@ import numpy as np  # noqa: E402  (numba requires numpy)
 
 from numba.core.errors import TypingError  # noqa: E402
 
-from pyarrow.numba import _register, is_valid, string_len  # noqa: E402
+from pyarrow.numba import _register  # noqa: E402  (registers the extension)
+from pyarrow.numba import (  # noqa: E402
+    from_any,
+    is_valid,
+    string_len,
+)
 from pyarrow.tests.numba_util import (  # noqa: E402
+    StreamProducer,
     at,
+    pandas_series,
     sizes,
     sum_and_nulls,
     total,
@@ -581,6 +588,41 @@ def test_decimal_words(unscaled):
     assert Decimal(high * 2 ** 64 + low) == Decimal(unscaled)
 
 
+PANDAS_PRODUCER = pytest.param(
+    lambda: pandas_series([2, 3, None, 5]),
+    id="pandas")
+POLARS_PRODUCER = pytest.param(
+    lambda: pytest.importorskip("polars").Series("x", [2, 3, None, 5]),
+    id="polars")
+IBIS_PRODUCER = pytest.param(
+    lambda: pytest.importorskip("ibis").memtable({"x": [2, 3, None, 5]}),
+    id="ibis")
+DUCKDB_PRODUCER = pytest.param(
+    lambda: pytest.importorskip("duckdb").sql(
+        "select * from (values (2), (3), (null), (5)) t(x)"),
+    id="duckdb")
+
+
+@pytest.mark.parametrize("make_producer", [
+    POLARS_PRODUCER, PANDAS_PRODUCER, IBIS_PRODUCER, DUCKDB_PRODUCER,
+])
+def test_reads_a_third_party_producer(make_producer):
+    from pyarrow.numba import register_producer
+
+    producer = make_producer()
+    register_producer(type(producer))
+    assert sum_and_nulls(producer) == (10, 1)
+
+
+def test_polars_series_is_read_zero_copy():
+    pl = pytest.importorskip("polars")
+
+    series = pl.Series([2, 3, None, 5])
+    # polars is stream-only: from_any() imports the stream's single chunk
+    assert (from_any(series).buffers()[1].address
+            == series.to_arrow().buffers()[1].address)
+
+
 @pytest.mark.parametrize("unsupported,value", [
     (pa.list_(pa.int64()), [1]),
     (pa.dictionary(pa.int32(), pa.string()), "a"),
@@ -621,3 +663,11 @@ def test_helpers_reject_other_types():
 
     with pytest.raises(TypingError):
         lengths(1)
+
+
+def test_stream_producer_reads_one_chunk():
+    stream = StreamProducer(pa.chunked_array([[1, 2, 3]], type=pa.int64()))
+    assert total(stream) == 6
+
+    with pytest.raises(TypeError, match="more than one chunk"):
+        total(StreamProducer(pa.chunked_array([[1, 2], [3]], type=pa.int64())))
