@@ -46,6 +46,15 @@ def _arrow_type_to_nb_type(ty: pa.DataType) -> nbt.Type:
     if _is_var_width(ty):
         # element reads go through StringViewType, there is no scalar type
         return nbt.uint8
+    if pa.types.is_decimal(ty) and ty.bit_width == 128:
+        # (high, low) of the 128-bit two's complement integer, exact
+        return nbt.Tuple((nbt.int64, nbt.uint64))
+    # temporal types are their storage integers: no unit conversion here
+    if pa.types.is_date32(ty) or pa.types.is_time32(ty):
+        return nbt.int32
+    if (pa.types.is_date64(ty) or pa.types.is_time64(ty)
+            or pa.types.is_timestamp(ty) or pa.types.is_duration(ty)):
+        return nbt.int64
     if pa.types.is_boolean(ty):
         return nbt.boolean
     raise TypeError(f'Unsupported PyArrow type {ty}')

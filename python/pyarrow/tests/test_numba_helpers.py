@@ -64,13 +64,24 @@ def test_integer_type_mapping(arrow_type, bitwidth, signed):
 @pytest.mark.parametrize("arrow_type,expected", [
     (pa.float32(), "float32"),
     (pa.float64(), "float64"),
+    (pa.date32(), "int32"),
+    (pa.time32("s"), "int32"),
+    (pa.date64(), "int64"),
+    (pa.time64("us"), "int64"),
+    (pa.timestamp("us"), "int64"),
+    (pa.duration("s"), "int64"),
     (pa.bool_(), "bool"),
 ])
 def test_scalar_type_mapping(arrow_type, expected):
     assert str(_arrow_type_to_nb_type(arrow_type)) == expected
 
 
-def test_unsupported_type_mapping_raises():
+def test_var_width_and_decimal_mapping():
+    import numba.core.types as nbt
+
+    assert _arrow_type_to_nb_type(pa.string()) == nbt.uint8
+    assert _arrow_type_to_nb_type(pa.decimal128(20, 2)) == nbt.Tuple(
+        (nbt.int64, nbt.uint64))
     with pytest.raises(TypeError, match="Unsupported PyArrow type"):
         _arrow_type_to_nb_type(pa.decimal256(40, 2))
     with pytest.raises(TypeError, match="Unsupported PyArrow type"):

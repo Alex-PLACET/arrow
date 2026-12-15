@@ -81,6 +81,13 @@ def _scalar_value(scalar: pa.Scalar) -> object:
     """The Python value of *scalar*: ``None`` when it is null."""
     if not scalar.is_valid:
         return None
+    if pa.types.is_temporal(scalar.type):
+        # the storage integer, with no unit conversion
+        return scalar.value
+    if pa.types.is_decimal128(scalar.type):
+        # the unscaled value as (high, low) of its two's complement integer
+        unscaled = int(scalar.as_py().scaleb(scalar.type.scale))
+        return unscaled >> 64, unscaled & (2 ** 64 - 1)
     return scalar.as_py()
 
 

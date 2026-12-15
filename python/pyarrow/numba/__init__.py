@@ -45,8 +45,11 @@ Arrow type             ``a[i]`` in ``@njit``
 int8 .. int64          ``Optional[int]``
 uint8 .. uint64        ``Optional[int]``
 float32, float64       ``Optional[float]``
+date32/64, time32/64   storage integer (days, ms, s, us)
+timestamp, duration    storage integer
 string, binary,        ``StringView``: ``string_len(v)``, ``v.valid``,
 fixed_size_binary      boxes to bytes
+decimal128             ``(high, low)``: the unscaled value, exact
 bool                   ``Optional[bool]``, read from the bit-packed buffer
 =====================  =================================================
 
@@ -60,11 +63,15 @@ A ``pa.DataType`` argument and ``a.type`` are compile-time constants: ``==``
 and ``!=`` fold, and returning one gives back the same data type.
 
 A ``pa.Scalar`` argument arrives as its value, or ``None`` when null, typed
-like the matching Arrow type's value. Returning it gives a Python value.
-String and binary scalars are not supported.
+like ``a[i]`` for the same type. Returning it gives a Python value. String and
+binary scalars are not supported.
 
 Limits
 ------
+* ``decimal128`` has no 128-bit arithmetic in ``@njit``: the two words are
+  exact; cast with ``pyarrow.compute.cast`` first when a double is what you
+  want. ``+`` on two ``(high, low)`` pairs concatenates the tuples, it does
+  not add the values.
 * Returning an array *argument* raises ``NotImplementedError`` at compile
   time: its buffers are released when the call returns. Return a built array
   instead.

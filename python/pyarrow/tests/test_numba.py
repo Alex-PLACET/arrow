@@ -17,6 +17,7 @@
 
 """Reading Arrow arrays: element types, nulls, layouts."""
 
+import datetime
 from decimal import Decimal
 
 import pytest
@@ -50,6 +51,9 @@ INDEX_TYPES = {
     "int64": ([10, None, 30], [10, None, 30], pa.int64()),
     "bool": ([True, None, False], [True, None, False], pa.bool_()),
     "string": (["ab", None, "c"], [b"ab", None, b"c"], pa.string()),
+    "decimal128": ([Decimal("1.5"), None, Decimal("-2.5")],
+                   [(0, 15), None, (-1, 2 ** 64 - 25)],
+                   pa.decimal128(5, 1)),
 }
 
 
@@ -92,6 +96,8 @@ SCALAR_TYPES = [
     pa.int8(), pa.int16(), pa.int32(), pa.int64(),
     pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64(),
     pa.float32(), pa.float64(),
+    pa.date32(), pa.date64(), pa.time32("s"), pa.time64("us"),
+    pa.timestamp("us"), pa.duration("s"),
 ]
 
 
@@ -178,6 +184,17 @@ def test_scalar_argument_is_refined_by_none_check():
         return s + 1 if s is not None else -1
 
     assert increment(pa.scalar(41)) == 42
+
+
+def test_temporal_and_decimal_scalars():
+    @nb.njit
+    def ident(s):
+        return s
+
+    assert ident(pa.scalar(5, pa.timestamp("s"))) == 5
+    assert ident(pa.scalar(datetime.date(2020, 1, 2))) == 18263
+    assert ident(pa.scalar(Decimal("-2.5"), pa.decimal128(5, 1))) == (
+        -1, 2 ** 64 - 25)
 
 
 @pytest.mark.parametrize("scalar", [pa.scalar([1]), pa.scalar("a")],
@@ -297,6 +314,37 @@ def test_validity_bitmap_with_no_nulls(null_count):
 
     assert total(array) == 60
     assert valid_flags(array).tolist() == [True, True, True]
+
+
+def test_decimal128_reads_exactly():
+    values = [Decimal("12345.67"), None, Decimal("-0.01")]
+    array = pa.array(values, type=pa.decimal128(20, 2))
+
+    @nb.njit
+    def ordered(a, i, j):
+        return a[i] < a[j]
+
+    def unscaled(i):
+        raw = at(array, i)
+        return None if raw is None else Decimal(raw[0] * 2 ** 64 + raw[1])
+
+    assert [unscaled(i) for i in range(3)] == [Decimal(1234567), None, Decimal(-1)]
+    assert ordered(array, 2, 0)          # -0.01 < 12345.67
+
+
+@pytest.mark.parametrize("unscaled", [
+    1234567, 2 ** 63 + 5, -1, -(2 ** 80) + 7, 2 ** 100,
+], ids=["small", "high_bit", "minus_one", "wide_negative", "wide_positive"])
+def test_decimal_words(unscaled):
+    """The exact two-word value, for every sign and width."""
+    array = pa.array([Decimal(unscaled)], type=pa.decimal128(38, 0))
+
+    @nb.njit
+    def words(a):
+        return a[0]
+
+    high, low = words(array)
+    assert Decimal(high * 2 ** 64 + low) == Decimal(unscaled)
 
 
 @pytest.mark.parametrize("unsupported,value", [

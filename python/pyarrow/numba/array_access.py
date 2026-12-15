@@ -156,6 +156,16 @@ def _load_value_ll(context: BaseContext, builder: ir.IRBuilder,
         # bit-packed values: one bit per element, no byte per value
         return _bit_ll(builder, data_buffer, i)
 
+    if pa.types.is_decimal(arr_type.arrow_type):
+        # 128-bit little-endian two's complement, returned as (high, low):
+        # exact, and tuple order compares like the value
+        words = builder.bitcast(data_buffer, ir.IntType(64).as_pointer())
+        pair = builder.mul(i, ir.Constant(i.type, 2))
+        low = builder.load(cgutils.gep(builder, words, pair))
+        high = builder.load(
+            cgutils.gep(builder, words, builder.add(pair, ir.Constant(i.type, 1))))
+        return context.make_tuple(builder, numba_type, [high, low])
+
     data_buffer = builder.bitcast(
         data_buffer, context.get_data_type(numba_type).as_pointer())
     return builder.load(cgutils.gep(builder, data_buffer, i))
