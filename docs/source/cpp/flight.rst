@@ -345,6 +345,36 @@ timeouts. For cancellation, the server needs to manually poll
 client has cancelled the call, and if so, break out of any processing
 the server is currently doing.
 
+Asynchronous Client Calls
+=========================
+
+With gRPC 1.40 or later, :class:`arrow::flight::FlightClient` also offers
+asynchronous calls such as ``DoGetAsync``. They return at once and report to a
+listener, so no application thread waits on a call. ``supports_async()`` tells
+whether they are available; when they are not, the listener's ``OnFinish``
+receives ``NotImplemented`` immediately.
+
+Listener callbacks run on gRPC threads, one at a time and never nested, and
+may run before the call that triggered them returns. They must return
+promptly, must not wait for another callback of the same listener, and must
+not throw: hand heavier work to another thread.
+
+Listeners with a ``RequestNext()`` method read nothing until asked. Each
+accepted request is answered by exactly one ``OnNext`` or by ``OnFinish``, and
+a request made while one is pending returns ``Invalid``. The end of the stream
+is ``OnFinish`` with an OK status.
+
+``TryCancel()`` ends the whole call, and ``OnFinish`` follows even if no read
+is pending, with ``Cancelled`` and a ``FlightStatusDetail`` of
+``FlightStatusCode::Cancelled``. ``FlightCallOptions::timeout`` bounds the
+whole call the same way and ends it with ``IOError`` and
+``FlightStatusCode::TimedOut``. ``FlightCallOptions::stop_token`` is ignored
+by asynchronous calls.
+
+``FlightClient::Close()`` does not cancel asynchronous calls: call
+``TryCancel()`` on each and wait for its ``OnFinish`` before closing the
+client.
+
 Enabling TLS
 ============
 

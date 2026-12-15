@@ -305,6 +305,13 @@ class ARROW_FLIGHT_EXPORT AsyncClientTest : public FlightTest {
   void TestDoGetCancel();
   void TestDoGetDecodeError();
   void TestDoGetDictionaries();
+  void TestDoGetMetadata();
+  void TestDoGetSchemaOnly();
+  void TestDoGetDeadline();
+  void TestDoGetWorkerRequests();
+  void TestDoGetControlRace();
+  void TestDoGetListenerLifetime();
+  void TestDoGetConcurrent();
 
  private:
   std::unique_ptr<FlightClient> client_;
@@ -322,7 +329,14 @@ class ARROW_FLIGHT_EXPORT AsyncClientTest : public FlightTest {
   TEST_F(FIXTURE, TestDoGetErrors) { TestDoGetErrors(); }                       \
   TEST_F(FIXTURE, TestDoGetCancel) { TestDoGetCancel(); }                       \
   TEST_F(FIXTURE, TestDoGetDecodeError) { TestDoGetDecodeError(); }             \
-  TEST_F(FIXTURE, TestDoGetDictionaries) { TestDoGetDictionaries(); }
+  TEST_F(FIXTURE, TestDoGetDictionaries) { TestDoGetDictionaries(); }           \
+  TEST_F(FIXTURE, TestDoGetMetadata) { TestDoGetMetadata(); }                   \
+  TEST_F(FIXTURE, TestDoGetSchemaOnly) { TestDoGetSchemaOnly(); }               \
+  TEST_F(FIXTURE, TestDoGetDeadline) { TestDoGetDeadline(); }                   \
+  TEST_F(FIXTURE, TestDoGetWorkerRequests) { TestDoGetWorkerRequests(); }       \
+  TEST_F(FIXTURE, TestDoGetControlRace) { TestDoGetControlRace(); }             \
+  TEST_F(FIXTURE, TestDoGetListenerLifetime) { TestDoGetListenerLifetime(); }   \
+  TEST_F(FIXTURE, TestDoGetConcurrent) { TestDoGetConcurrent(); }
 
 }  // namespace flight
 }  // namespace arrow
