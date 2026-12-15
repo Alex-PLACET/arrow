@@ -15,13 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <chrono>
 #include <memory>
+#include <string>
+#include <thread>
 
 #include "arrow/flight/test_flight_server.h"
 
 #include "arrow/array/array_base.h"
 #include "arrow/array/array_primitive.h"
 #include "arrow/array/builder_primitive.h"
+#include "arrow/buffer.h"
 #include "arrow/flight/server.h"
 #include "arrow/flight/test_util.h"
 #include "arrow/flight/type_fwd.h"
@@ -48,6 +52,53 @@ class ErrorRecordBatchReader : public RecordBatchReader {
 
  private:
   std::shared_ptr<Schema> schema_;
+};
+
+/// Tags the schema message with "schema" and batch i with "i".
+class AppMetadataStream : public FlightDataStream {
+ public:
+  explicit AppMetadataStream(std::shared_ptr<RecordBatchReader> reader)
+      : stream_(std::move(reader)) {}
+  std::shared_ptr<Schema> schema() override { return stream_.schema(); }
+  arrow::Result<FlightPayload> GetSchemaPayload() override {
+    ARROW_ASSIGN_OR_RAISE(auto payload, stream_.GetSchemaPayload());
+    payload.app_metadata = Buffer::FromString("schema");
+    return payload;
+  }
+  arrow::Result<FlightPayload> Next() override {
+    ARROW_ASSIGN_OR_RAISE(auto payload, stream_.Next());
+    if (payload.ipc_message.metadata) {
+      payload.app_metadata = Buffer::FromString(std::to_string(index_++));
+    }
+    return payload;
+  }
+
+ private:
+  RecordBatchStream stream_;
+  int index_ = 0;
+};
+
+/// Sends the schema, then nothing until the client cancels or times out.
+/// Gives up after 10 s, so a broken test fails instead of hanging the server.
+class StallingStream : public FlightDataStream {
+ public:
+  StallingStream(const ServerCallContext& context,
+                 std::shared_ptr<RecordBatchReader> reader)
+      : context_(context), stream_(std::move(reader)) {}
+  std::shared_ptr<Schema> schema() override { return stream_.schema(); }
+  arrow::Result<FlightPayload> GetSchemaPayload() override {
+    return stream_.GetSchemaPayload();
+  }
+  arrow::Result<FlightPayload> Next() override {
+    for (int i = 0; i < 1000 && !context_.is_cancelled(); i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return FlightPayload{};
+  }
+
+ private:
+  const ServerCallContext& context_;
+  RecordBatchStream stream_;
 };
 
 Status GetBatchForFlight(const Ticket& ticket, std::shared_ptr<RecordBatchReader>* out) {
@@ -133,6 +184,22 @@ Status TestFlightServer::DoGet(const ServerCallContext& context, const Ticket& r
   if (request.ticket == "ticket-stream-error") {
     auto reader = std::make_shared<ErrorRecordBatchReader>();
     *data_stream = std::make_unique<RecordBatchStream>(std::move(reader));
+    return Status::OK();
+  }
+  if (request.ticket == "ticket-schema-only" || request.ticket == "ticket-stall") {
+    ARROW_ASSIGN_OR_RAISE(auto reader, RecordBatchReader::Make({}, ExampleIntSchema()));
+    if (request.ticket == "ticket-stall") {
+      *data_stream = std::make_unique<StallingStream>(context, std::move(reader));
+    } else {
+      *data_stream = std::make_unique<RecordBatchStream>(reader);
+    }
+    return Status::OK();
+  }
+  if (request.ticket == "ticket-app-metadata") {
+    RecordBatchVector batches;
+    RETURN_NOT_OK(ExampleIntBatches(&batches));
+    ARROW_ASSIGN_OR_RAISE(auto reader, RecordBatchReader::Make(batches));
+    *data_stream = std::make_unique<AppMetadataStream>(std::move(reader));
     return Status::OK();
   }
 

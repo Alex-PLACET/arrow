@@ -343,10 +343,14 @@ class ARROW_FLIGHT_EXPORT FlightClient {
     return DoGet({}, ticket);
   }
 
-  /// \brief Asynchronous DoGet.
-  /// \param[in] options Per-RPC options (read_options and memory_manager apply)
+  /// \brief Asynchronous DoGet, paced by AsyncFlightStreamListener::RequestNext().
+  /// \param[in] options Per-RPC options: timeout (a deadline for the whole call,
+  ///   enforced even while no read is requested), headers, read_options and
+  ///   memory_manager apply. stop_token is ignored: call TryCancel() instead.
   /// \param[in] ticket The flight ticket to use
-  /// \param[in] listener Callbacks for the schema, each requested chunk and completion
+  /// \param[in] listener Callbacks for the schema, each requested chunk and
+  ///   completion. If the transport does not support async calls (see
+  ///   supports_async()), OnFinish() reports NotImplemented on the calling thread.
   void DoGetAsync(const FlightCallOptions& options, const Ticket& ticket,
                   std::shared_ptr<AsyncFlightStreamListener> listener);
   void DoGetAsync(const Ticket& ticket,
@@ -419,6 +423,9 @@ class ARROW_FLIGHT_EXPORT FlightClient {
   /// the destructor if not already called, but this gives the
   /// application no chance to handle errors, so it is recommended to
   /// explicitly close the client.
+  ///
+  /// Async calls still running are not cancelled: call TryCancel() on each
+  /// and wait for its OnFinish() first.
   ///
   /// \since 8.0.0
   Status Close();

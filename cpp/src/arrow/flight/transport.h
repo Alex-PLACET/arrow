@@ -262,8 +262,11 @@ class ARROW_FLIGHT_EXPORT AsyncRpc {
   virtual ~AsyncRpc() = default;
   /// \brief Request cancellation of the RPC.
   virtual void TryCancel() {}
-  /// \brief Ask for the next streamed message. Only needed for DoGet.
-  virtual void RequestNext() {}
+  /// \brief Ask for the next streamed message. Only needed for streams paced by
+  /// RequestNext().
+  virtual Status RequestNext() {
+    return Status::NotImplemented("RequestNext for this RPC");
+  }
 
   /// Only needed for DoPut/DoExchange
   virtual void Begin(const FlightDescriptor& descriptor, std::shared_ptr<Schema> schema) {

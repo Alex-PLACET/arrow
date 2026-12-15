@@ -1826,26 +1826,64 @@ namespace {
 class DoGetListener : public AsyncFlightStreamListener {
  public:
   void OnSchema(std::shared_ptr<Schema> s) override {
+    CallbackScope scope(this);
     schema.MarkFinished(std::move(s));
-    if (auto_request) RequestNext();
   }
 
   void OnNext(FlightStreamChunk chunk) override {
+    CallbackScope scope(this);
     chunks.push_back(std::move(chunk));
-    if (auto_request) RequestNext();
+    count++;
+    if (auto_request) ASSERT_OK(this->RequestNext());
   }
 
   void OnFinish(Status status) override {
+    CallbackScope scope(this);
     ASSERT_FALSE(finished.is_finished());
     finished.MarkFinished(std::move(status));
   }
 
-  /// Request the next chunk from inside each callback.
+  /// Request the next chunk from inside each OnNext.
   std::atomic<bool> auto_request{true};
+  std::atomic<int> count{0};
   Future<std::shared_ptr<Schema>> schema = Future<std::shared_ptr<Schema>>::Make();
   std::vector<FlightStreamChunk> chunks;
   Future<> finished = Future<>::Make();
+
+ private:
+  /// Fails the test if callbacks overlap or nest.
+  struct CallbackScope {
+    explicit CallbackScope(DoGetListener* l) : listener(l) {
+      EXPECT_FALSE(listener->in_callback_.exchange(true));
+    }
+    ~CallbackScope() { listener->in_callback_ = false; }
+    DoGetListener* listener;
+  };
+  std::atomic<bool> in_callback_{false};
 };
+
+void AssertFlightCode(FlightStatusCode code, const Status& status) {
+  auto detail = FlightStatusDetail::UnwrapStatus(status);
+  ASSERT_NE(nullptr, detail) << status.ToString();
+  ASSERT_EQ(code, detail->code()) << status.ToString();
+}
+
+/// Calls RequestNext() and TryCancel() from another thread until the call
+/// finishes: neither may touch the call once reading has stopped.
+template <typename Listener>
+void HammerControls(Listener* listener) {
+  std::atomic<bool> stop{false};
+  std::thread controls([&] {
+    while (!stop && !listener->finished.is_finished()) {
+      ARROW_UNUSED(listener->RequestNext());
+      listener->TryCancel();
+    }
+  });
+  const bool finished = listener->finished.Wait(kDefaultAssertFinishesWaitSeconds);
+  stop = true;
+  controls.join();
+  ASSERT_TRUE(finished);
+}
 }  // namespace
 
 void AsyncClientTest::SetUpTest() {
@@ -1962,25 +2000,24 @@ void AsyncClientTest::TestDoGet() {
   listener->auto_request = false;
   client_->DoGetAsync(Ticket{"ticket-ints-1"}, listener);
 
-  ASSERT_FINISHES_OK_AND_ASSIGN(auto schema, listener->schema);
-  AssertSchemaEqual(*expected[0]->schema(), *schema);
-  // Nothing is delivered until requested.
+  // Nothing is read until requested, not even the schema.
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  ASSERT_TRUE(listener->chunks.empty());
+  ASSERT_FALSE(listener->schema.is_finished());
+  ASSERT_EQ(0, listener->count.load());
 
   listener->auto_request = true;
-  listener->RequestNext();
-  // Ignored: a request is already pending.
-  listener->RequestNext();
+  ASSERT_OK(listener->RequestNext());
   ASSERT_FINISHES_OK(listener->finished);
 
+  ASSERT_FINISHES_OK_AND_ASSIGN(auto schema, listener->schema);
+  AssertSchemaEqual(*expected[0]->schema(), *schema);
   ASSERT_EQ(expected.size(), listener->chunks.size());
   for (size_t i = 0; i < expected.size(); i++) {
     AssertBatchesEqual(*expected[i], *listener->chunks[i].data);
   }
-  // Harmless once the call is over.
+  // The call is over: a request is refused, and cancelling is harmless.
+  ASSERT_RAISES(Invalid, listener->RequestNext());
   listener->TryCancel();
-  listener->RequestNext();
 }
 
 void AsyncClientTest::TestDoGetErrors() {
@@ -1999,6 +2036,7 @@ void AsyncClientTest::TestDoGetErrors() {
     ARROW_SCOPED_TRACE("ticket = ", c.ticket);
     auto listener = std::make_shared<DoGetListener>();
     client_->DoGetAsync(Ticket{c.ticket}, listener);
+    ASSERT_OK(listener->RequestNext());
     ASSERT_TRUE(listener->finished.Wait(kDefaultAssertFinishesWaitSeconds));
     ASSERT_EQ(c.code, listener->finished.status().code());
     ASSERT_THAT(listener->finished.status().ToString(), ::testing::HasSubstr(c.message));
@@ -2007,13 +2045,33 @@ void AsyncClientTest::TestDoGetErrors() {
 }
 
 void AsyncClientTest::TestDoGetCancel() {
-  auto listener = std::make_shared<DoGetListener>();
-  listener->auto_request = false;
-  client_->DoGetAsync(Ticket{"ticket-ints-1"}, listener);
-  ASSERT_FINISHES_OK(listener->schema);
-  listener->TryCancel();
-  ASSERT_FINISHES_AND_RAISES(Cancelled, listener->finished);
-  ASSERT_TRUE(listener->chunks.empty());
+  {
+    // Cancelling a call that nothing requested ends it all the same.
+    auto listener = std::make_shared<DoGetListener>();
+    listener->auto_request = false;
+    client_->DoGetAsync(Ticket{"ticket-ints-1"}, listener);
+    listener->TryCancel();
+    ASSERT_FINISHES_AND_RAISES(Cancelled, listener->finished);
+    ASSERT_NO_FATAL_FAILURE(
+        AssertFlightCode(FlightStatusCode::Cancelled, listener->finished.status()));
+    ASSERT_FALSE(listener->schema.is_finished());
+    ASSERT_TRUE(listener->chunks.empty());
+    ASSERT_RAISES(Invalid, listener->RequestNext());
+  }
+  {
+    // So does cancelling while a read is pending and the server is silent.
+    auto listener = std::make_shared<DoGetListener>();
+    client_->DoGetAsync(Ticket{"ticket-stall"}, listener);
+    ASSERT_OK(listener->RequestNext());
+    ASSERT_FINISHES_OK(listener->schema);
+    // The request is still pending: the schema did not answer it.
+    ASSERT_RAISES(Invalid, listener->RequestNext());
+    listener->TryCancel();
+    ASSERT_FINISHES_AND_RAISES(Cancelled, listener->finished);
+    ASSERT_NO_FATAL_FAILURE(
+        AssertFlightCode(FlightStatusCode::Cancelled, listener->finished.status()));
+    ASSERT_TRUE(listener->chunks.empty());
+  }
 }
 
 void AsyncClientTest::TestDoGetDecodeError() {
@@ -2022,6 +2080,7 @@ void AsyncClientTest::TestDoGetDecodeError() {
   options.read_options.included_fields = {99};
   auto listener = std::make_shared<DoGetListener>();
   client_->DoGetAsync(options, Ticket{"ticket-ints-1"}, listener);
+  ASSERT_OK(listener->RequestNext());
   EXPECT_FINISHES_AND_RAISES_WITH_MESSAGE_THAT(
       Invalid, ::testing::HasSubstr("Out of bounds field index"), listener->finished);
   ASSERT_FALSE(listener->schema.is_finished());
@@ -2033,10 +2092,131 @@ void AsyncClientTest::TestDoGetDictionaries() {
   ASSERT_OK(ExampleDictBatches(&expected));
   auto listener = std::make_shared<DoGetListener>();
   client_->DoGetAsync(Ticket{"ticket-dicts-1"}, listener);
+  ASSERT_OK(listener->RequestNext());
   ASSERT_FINISHES_OK(listener->finished);
   ASSERT_EQ(expected.size(), listener->chunks.size());
   for (size_t i = 0; i < expected.size(); i++) {
     AssertBatchesEqual(*expected[i], *listener->chunks[i].data);
+  }
+}
+
+void AsyncClientTest::TestDoGetMetadata() {
+  RecordBatchVector expected;
+  ASSERT_OK(ExampleIntBatches(&expected));
+  auto listener = std::make_shared<DoGetListener>();
+  client_->DoGetAsync(Ticket{"ticket-app-metadata"}, listener);
+  ASSERT_OK(listener->RequestNext());
+  ASSERT_FINISHES_OK(listener->finished);
+
+  // The schema message's app_metadata is a metadata-only chunk of its own.
+  ASSERT_EQ(expected.size() + 1, listener->chunks.size());
+  ASSERT_EQ(nullptr, listener->chunks[0].data);
+  ASSERT_EQ("schema", listener->chunks[0].app_metadata->ToString());
+  for (size_t i = 0; i < expected.size(); i++) {
+    const auto& chunk = listener->chunks[i + 1];
+    AssertBatchesEqual(*expected[i], *chunk.data);
+    ASSERT_EQ(std::to_string(i), chunk.app_metadata->ToString());
+  }
+}
+
+void AsyncClientTest::TestDoGetSchemaOnly() {
+  auto listener = std::make_shared<DoGetListener>();
+  client_->DoGetAsync(Ticket{"ticket-schema-only"}, listener);
+  ASSERT_OK(listener->RequestNext());
+  ASSERT_FINISHES_OK(listener->finished);
+  ASSERT_FINISHES_OK_AND_ASSIGN(auto schema, listener->schema);
+  AssertSchemaEqual(*ExampleIntSchema(), *schema);
+  ASSERT_TRUE(listener->chunks.empty());
+}
+
+void AsyncClientTest::TestDoGetDeadline() {
+  FlightCallOptions options;
+  options.timeout = TimeoutDuration{0.2};
+
+  struct Case {
+    std::string ticket;
+    bool request;
+  };
+  for (const auto& c : std::vector<Case>{
+           {"ticket-stall", false}, {"ticket-ints-1", false}, {"ticket-stall", true}}) {
+    ARROW_SCOPED_TRACE("ticket = ", c.ticket, ", request = ", c.request);
+    auto listener = std::make_shared<DoGetListener>();
+    listener->auto_request = false;
+    client_->DoGetAsync(options, Ticket{c.ticket}, listener);
+    if (c.request) ASSERT_OK(listener->RequestNext());
+
+    // The deadline ends the call whether or not a read is pending.
+    ASSERT_TRUE(listener->finished.Wait(10));
+    const Status status = listener->finished.status();
+    ASSERT_RAISES(IOError, status);
+    ASSERT_NO_FATAL_FAILURE(AssertFlightCode(FlightStatusCode::TimedOut, status));
+    ASSERT_EQ(c.request, listener->schema.is_finished());
+    ASSERT_TRUE(listener->chunks.empty());
+  }
+}
+
+void AsyncClientTest::TestDoGetWorkerRequests() {
+  RecordBatchVector expected;
+  ASSERT_OK(ExampleIntBatches(&expected));
+  auto listener = std::make_shared<DoGetListener>();
+  listener->auto_request = false;
+  client_->DoGetAsync(Ticket{"ticket-ints-1"}, listener);
+
+  // Each request, made from this thread, is answered by exactly one chunk.
+  for (int i = 0; i < static_cast<int>(expected.size()); i++) {
+    ASSERT_OK(listener->RequestNext());
+    BusyWait(kDefaultAssertFinishesWaitSeconds,
+             [&] { return listener->count.load() == i + 1; });
+    ASSERT_EQ(i + 1, listener->count.load());
+  }
+  // Nothing is left: the last request is answered by the end of the stream.
+  ASSERT_OK(listener->RequestNext());
+  ASSERT_FINISHES_OK(listener->finished);
+
+  ASSERT_EQ(expected.size(), listener->chunks.size());
+  for (size_t i = 0; i < expected.size(); i++) {
+    AssertBatchesEqual(*expected[i], *listener->chunks[i].data);
+  }
+}
+
+void AsyncClientTest::TestDoGetControlRace() {
+  for (int i = 0; i < 100; i++) {
+    auto listener = std::make_shared<DoGetListener>();
+    listener->auto_request = false;
+    client_->DoGetAsync(Ticket{"ticket-ints-1"}, listener);
+    ASSERT_NO_FATAL_FAILURE(HammerControls(listener.get()));
+    const Status status = listener->finished.status();
+    ASSERT_TRUE(status.ok() || status.IsCancelled()) << status.ToString();
+  }
+}
+
+void AsyncClientTest::TestDoGetListenerLifetime() {
+  auto finished = Future<>::Make();
+  {
+    // Bad client code: drop the listener while the call runs. The transport
+    // keeps it alive until OnFinish() has returned.
+    auto listener = std::make_shared<DoGetListener>();
+    listener->finished = finished;
+    client_->DoGetAsync(Ticket{"ticket-ints-1"}, listener);
+    ASSERT_OK(listener->RequestNext());
+  }
+  ASSERT_FINISHES_OK(finished);
+}
+
+void AsyncClientTest::TestDoGetConcurrent() {
+  RecordBatchVector expected;
+  ASSERT_OK(ExampleIntBatches(&expected));
+
+  std::vector<std::shared_ptr<DoGetListener>> listeners;
+  for (int i = 0; i < 64; i++) {
+    auto listener = std::make_shared<DoGetListener>();
+    client_->DoGetAsync(Ticket{"ticket-ints-1"}, listener);
+    ASSERT_OK(listener->RequestNext());
+    listeners.push_back(std::move(listener));
+  }
+  for (const auto& listener : listeners) {
+    ASSERT_FINISHES_OK(listener->finished);
+    ASSERT_EQ(expected.size(), listener->chunks.size());
   }
 }
 

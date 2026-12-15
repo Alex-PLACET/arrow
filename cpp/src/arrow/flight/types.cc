@@ -1217,11 +1217,10 @@ void AsyncListenerBase::TryCancel() {
   }
 }
 
-void AsyncFlightStreamListener::RequestNext() {
+Status AsyncFlightStreamListener::RequestNext() {
   std::lock_guard<std::mutex> lock(rpc_mutex_);
-  if (rpc_state_) {
-    rpc_state_->RequestNext();
-  }
+  if (!rpc_state_) return Status::Invalid("No call in progress");
+  return rpc_state_->RequestNext();
 }
 
 }  // namespace flight

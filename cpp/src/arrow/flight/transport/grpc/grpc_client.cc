@@ -17,11 +17,14 @@
 
 #include "arrow/flight/transport/grpc/grpc_client.h"
 
+#include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -31,6 +34,7 @@
 
 #include "arrow/flight/transport/grpc/customize_grpc.h"
 
+#include <grpcpp/alarm.h>
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/support/client_callback.h>
 #if defined(GRPC_NAMESPACE_FOR_TLS_CREDENTIALS_OPTIONS)
@@ -609,6 +613,51 @@ class FinishedFlag {
   bool finished_{false};
 };
 
+/// Calls expire() once the call's deadline passes. Paced streams need it:
+/// gRPC fails the call at its deadline, but OnDone() waits for the hold a
+/// stream keeps while no read is requested. The alarm holds the reactor
+/// until it fires or is disarmed, so expire() never outlives the call.
+class DeadlineAlarm {
+ public:
+  /// Call before StartCall(): gRPC only takes holds added before it.
+  template <typename Reactor>
+  void Arm(Reactor* reactor, const ::grpc::ClientContext& context,
+           std::function<void()> expire) {
+    const auto deadline = context.deadline();
+    if (deadline == std::chrono::system_clock::time_point::max()) return;
+    reactor->AddHold();
+    alarm_.emplace();
+    alarm_->Set(deadline, [reactor, expire = std::move(expire)](bool fired) {
+      if (fired) expire();
+      reactor->RemoveHold();
+    });
+  }
+
+  /// Release the alarm's hold now: call once reading stopped for good.
+  void Disarm() {
+    if (alarm_) alarm_->Cancel();
+  }
+
+ private:
+  std::optional<::grpc::Alarm> alarm_;
+};
+
+/// The status of a stream whose unread data TryCancel() or the deadline
+/// dropped: gRPC's status, unless that hides the drop (OK) or the deadline
+/// (CANCELLED, when the cancel at the deadline beat gRPC's own).
+Status AbandonedStreamStatus(const ::grpc::Status& status, bool timed_out,
+                             ::grpc::ClientContext* context) {
+  if (timed_out &&
+      (status.ok() || status.error_code() == ::grpc::StatusCode::CANCELLED)) {
+    return FromGrpcStatus(
+        ::grpc::Status(::grpc::StatusCode::DEADLINE_EXCEEDED, "Deadline Exceeded"));
+  }
+  if (status.ok()) {
+    return FromGrpcStatus(::grpc::Status(::grpc::StatusCode::CANCELLED, "Cancelled"));
+  }
+  return FromGrpcStatus(status, context);
+}
+
 // XXX: it appears that if we destruct gRPC resources (like a
 // ClientContext) from a gRPC callback, we will be running on a gRPC
 // thread and we may attempt to join ourselves (because gRPC
@@ -724,11 +773,12 @@ class DoGetDecoderListener final : public AsyncFlightDataListener {
 
 /// An async DoGet paced by AsyncFlightStreamListener::RequestNext().
 ///
-/// The hold taken in Start() is released exactly once, from OnReadDone(), when
-/// reading stops for good (end of stream, cancel or decode failure): pausing
-/// for a request keeps it, so OnDone() never fires with messages left unread.
-/// User callbacks never run with mu_ held, and gRPC ops are started after
-/// releasing it.
+/// Nothing is read before a request. The hold taken in Start() is released
+/// exactly once, by EndReads(), when reading stops for good (end of stream,
+/// cancel, deadline or decode failure): pausing for a request keeps it, so
+/// OnDone() never fires with messages left unread, and the deadline alarm
+/// ends an idle call. User callbacks never run with mu_ held, and gRPC ops
+/// are started after releasing it.
 class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
                        public internal::AsyncRpc {
  public:
@@ -747,35 +797,34 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
 
   void Start() {
     AddHold();
-    StartRead(Cast(&read_data_));
+    alarm_.Arm(this, rpc.context, [this] { Cancel(/*timed_out=*/true); });
+    bool read;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      started_ = true;
+      read = reading_ = requested_ || cancelled_;
+    }
+    if (read) StartRead(Cast(&read_data_));
     StartCall();
   }
 
-  void RequestNext() override {
+  Status RequestNext() override {
     {
       std::lock_guard<std::mutex> lock(mu_);
-      if (done_ || cancelled_ || failed_ || end_of_stream_ || requested_) return;
+      if (cancelled_ || failed_ || end_of_stream_) {
+        return Status::Invalid("The stream has ended or was cancelled");
+      }
+      if (requested_) return Status::Invalid("A read is already pending");
       requested_ = true;
       // The read in flight, or the one being processed, picks the request up.
-      if (reading_) return;
+      if (!started_ || reading_) return Status::OK();
       reading_ = true;
     }
     StartRead(Cast(&read_data_));
+    return Status::OK();
   }
 
-  void TryCancel() override {
-    bool start;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (done_) return;
-      cancelled_ = true;
-      start = !reading_;
-      reading_ = true;
-    }
-    rpc.context.TryCancel();
-    // A paused call has no read whose completion could release the hold.
-    if (start) StartRead(Cast(&read_data_));
-  }
+  void TryCancel() override { Cancel(/*timed_out=*/false); }
 
   void OnReadDone(bool ok) override {
     {
@@ -787,7 +836,7 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
       }
     }
     if (!ok) {
-      RemoveHold();
+      EndReads();
       return;
     }
     if (memory_manager_ && read_data_.body) {
@@ -811,10 +860,10 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
       if (cancelled_) {
         reading_ = false;
         lock.unlock();
-        RemoveHold();
+        EndReads();
         return;
       }
-      if (schema_seen_ && !requested_) {
+      if (!requested_) {
         reading_ = false;
         return;
       }
@@ -823,14 +872,18 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
   }
 
   void OnDone(const ::grpc::Status& status) override {
+    bool cancelled, timed_out;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      done_ = true;
+      cancelled = cancelled_;
+      timed_out = timed_out_;
     }
     Status final_status;
     if (failed_) {
       // The gRPC status is the cancellation Fail() caused.
       final_status = std::move(client_status_);
+    } else if (cancelled) {
+      final_status = AbandonedStreamStatus(status, timed_out, &rpc.context);
     } else if (!status.ok()) {
       // Same mapping as the sync DoGet, which recovers the server's Arrow status.
       final_status = FromGrpcStatus(status, &rpc.context);
@@ -863,15 +916,37 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
   void DeliverChunk(FlightStreamChunk chunk) {
     {
       std::lock_guard<std::mutex> lock(mu_);
-      // Unrequested chunks are app_metadata sent before the first request (on
-      // the schema message, say), which the sync reader discards too.
-      if (cancelled_ || !requested_) return;
+      if (cancelled_) return;
+      // Reads start only on request, and a message yields at most one chunk.
+      DCHECK(requested_);
       requested_ = false;
     }
     listener_->OnNext(std::move(chunk));
   }
 
  private:
+  /// Cancel the RPC, unless reading already stopped: the read hold is gone
+  /// then, and a read started outside a reaction could outlive the call.
+  void Cancel(bool timed_out) {
+    bool start = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (cancelled_ || failed_ || end_of_stream_) return;
+      cancelled_ = true;
+      timed_out_ = timed_out;
+      // An idle call has no read whose completion could release the hold.
+      if (started_ && !reading_) start = reading_ = true;
+    }
+    rpc.context.TryCancel();
+    if (start) StartRead(Cast(&read_data_));
+  }
+
+  /// Reading stopped for good: release the read hold and the alarm's.
+  void EndReads() {
+    alarm_.Disarm();
+    RemoveHold();
+  }
+
   /// Only called from OnReadDone(): reading stops and the RPC is cancelled.
   void Fail(Status st) {
     client_status_ = std::move(st);
@@ -881,7 +956,7 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
       reading_ = false;
     }
     rpc.context.TryCancel();
-    RemoveHold();
+    EndReads();
   }
 
   /// Pretend to be pb::FlightData and intercept in SerializationTraits
@@ -898,16 +973,17 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
   Status client_status_;
 
   std::mutex mu_;
-  /// A read is outstanding or its completion is being processed. Start()
-  /// always reads, so this starts true: a RequestNext() or TryCancel() racing
-  /// with Start() must not start a second read.
-  bool reading_ = true;
+  bool started_ = false;
+  /// A read is outstanding or its completion is being processed.
+  bool reading_ = false;
   bool requested_ = false;
   bool schema_seen_ = false;
   bool cancelled_ = false;
+  /// Set with cancelled_ when the deadline alarm cancelled the call.
+  bool timed_out_ = false;
   bool failed_ = false;
   bool end_of_stream_ = false;
-  bool done_ = false;
+  DeadlineAlarm alarm_;
 
   // Destruct last
   FinishedFlag finished;
