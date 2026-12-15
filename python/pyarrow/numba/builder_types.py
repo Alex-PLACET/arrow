@@ -19,7 +19,7 @@
 
 Separate from the code generation so the type layer can be read without the
 LLVM. A builder owns its buffers through an NRT payload; the layout and the
-code that reads it are in ``builder``.
+code that reads it are in ``builder`` and ``builder_bulk``.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ from numba.core.typing.templates import (
 import pyarrow as pa
 
 from ._utils import MEMINFO, ArrowValueType, _is_var_width, int64_t
-from .array import _array_type
+from .array import PyArrowArrayType, _array_type
 from .poolbuffer import BUFFER_STATE
 
 # a buffer's slot in BUILDER_STATE, in Arrow buffer order
@@ -122,6 +122,41 @@ class ArrayBuilderAttribute(AttributeTemplate):
         if args or kws:
             return
         return signature(buffer_builder.array_type)
+
+    @bound_function("ArrayBuilder.append_many")
+    def resolve_append_many(self, buffer_builder, args, kws):
+        if kws or len(args) not in (1, 2):
+            return
+        values = args[0]
+        if _is_var_width(buffer_builder.arrow_type):
+            # another Arrow array of exactly this type: the offsets are copied
+            # at the builder's width, so a large_* source would be misread
+            if (len(args) != 1 or not isinstance(values, PyArrowArrayType)
+                    or values.arrow_type != buffer_builder.arrow_type):
+                return
+            return signature(nbt.none, values)
+        # a contiguous 1-D array of the element type: the batch is copied as
+        # raw memory, so any other dtype or a stride would be misread
+        if (not isinstance(values, nbt.Array) or values.ndim != 1
+                or not values.is_contig
+                or values.dtype != buffer_builder.numba_type):
+            return
+        if len(args) == 2:
+            # a same-length array of booleans: False marks a null
+            mask = args[1]
+            if (not isinstance(mask, nbt.Array) or mask.ndim != 1
+                    or not mask.is_contig or mask.dtype != nbt.boolean):
+                return
+            return signature(nbt.none, values, mask)
+        return signature(nbt.none, values)
+
+    @bound_function("ArrayBuilder.append_many_nulls")
+    def resolve_append_many_nulls(self, buffer_builder, args, kws):
+        # fixed-width only: a var-width null would also need an offset entry
+        if (kws or len(args) != 1 or not isinstance(args[0], nbt.Integer)
+                or _is_var_width(buffer_builder.arrow_type)):
+            return
+        return signature(nbt.none, nbt.intp)
 
 
 # {null_count, [validity, offsets, values]}: the payload of an ArrayBuilder
