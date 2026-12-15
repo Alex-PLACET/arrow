@@ -18,18 +18,37 @@
 """Run Numba compiled code on Arrow arrays.
 
 Reading is zero-copy: the producer's buffers are passed to the compiled code,
-never copied.
+never copied. The null test is emitted only for arrays that have nulls.
 
 >>> import numba as nb
 >>> import pyarrow as pa
 >>> @nb.njit
-... def describe(a, t, s):
-...     return len(a), a.null_count, a.type == t, s
->>> describe(pa.array([[1], None]), pa.list_(pa.int64()), pa.scalar(3))
-(2, 1, True, 3)
+... def sum_and_nulls(a):
+...     total = 0
+...     nulls = 0
+...     for i in range(len(a)):
+...         if a[i] is None:
+...             nulls += 1
+...         else:
+...             total += a[i]
+...     return total, nulls
+>>> sum_and_nulls(pa.array([2, 3, None] * 50))
+(250, 50)
 
-Every Arrow type can be passed: ``len(a)``, ``a.length``, ``a.null_count``,
-``a.offset`` and ``a.type`` work for all of them.
+Element types
+-------------
+=====================  =================================================
+Arrow type             ``a[i]`` in ``@njit``
+=====================  =================================================
+int8 .. int64          ``Optional[int]``
+uint8 .. uint64        ``Optional[int]``
+float32, float64       ``Optional[float]``
+bool                   ``Optional[bool]``, read from the bit-packed buffer
+=====================  =================================================
+
+Any other type (nested, dictionary, decimal256, …) can be passed: ``len(a)``,
+``a.null_count``, ``a.offset`` and ``a.type`` work, while ``a[i]`` and
+``is_valid`` raise ``TypeError`` at compile time.
 
 Types and scalars
 -----------------
@@ -53,8 +72,9 @@ Limits
 from __future__ import annotations
 
 from . import datatype, scalar  # noqa: F401  (registers their types)
+from .array_access import is_valid
 
-__all__ = []
+__all__ = ["is_valid"]
 
 
 def _register() -> bool:

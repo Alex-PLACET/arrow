@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Reading Arrow arrays: element types, nulls, producers, layouts."""
+"""Reading Arrow arrays: element types, nulls, layouts."""
 
 from decimal import Decimal
 
@@ -24,12 +24,96 @@ import pytest
 import pyarrow as pa
 
 nb = pytest.importorskip("numba")
+import numpy as np  # noqa: E402  (numba requires numpy)
 
 from numba.core.errors import TypingError  # noqa: E402
 
-from pyarrow.numba import _register  # noqa: E402  (registers the extension)
+from pyarrow.numba import _register, is_valid  # noqa: E402
+from pyarrow.tests.numba_util import (  # noqa: E402
+    at,
+    sum_and_nulls,
+    total,
+    valid_at,
+    valid_flags,
+)
 
 _register()
+
+
+def test_doc_example_reads_a_pyarrow_array():
+    arr = pa.array([2, 3, None] * 50)
+    assert sum_and_nulls(arr) == (250, 50)
+
+
+INDEX_TYPES = {
+    "int64": ([10, None, 30], [10, None, 30], pa.int64()),
+    "bool": ([True, None, False], [True, None, False], pa.bool_()),
+}
+
+
+@pytest.mark.parametrize("type_name", list(INDEX_TYPES))
+def test_index_forms_and_bounds(type_name):
+    """Positive, negative and out-of-range indexes on every element kind."""
+    values, expected, pa_type = INDEX_TYPES[type_name]
+    data = pa.array(values, type=pa_type)
+
+    assert [at(data, i) for i in range(3)] == expected
+    assert at(data, -1) == expected[-1]
+    for bad in (3, -4):
+        with pytest.raises(IndexError, match="out of range"):
+            at(data, bad)
+        with pytest.raises(IndexError, match="out of range"):
+            valid_at(data, bad)
+
+    assert valid_flags(data).tolist() == [value is not None for value in values]
+    assert valid_at(data, -1) is (values[-1] is not None)
+
+
+def test_non_integer_index_is_a_typing_error():
+    array = pa.array([1, 2, 3])
+
+    @nb.njit
+    def frac_index(a, i):
+        return a[i]
+
+    for func in (frac_index, valid_at):
+        with pytest.raises(TypingError, match="array indices must be integers"):
+            func(array, 1.5)
+
+
+def test_is_valid_matches_pyarrow():
+    array = pa.array([1, None, 3, None])
+    assert valid_flags(array).tolist() == array.is_valid().to_pylist()
+
+
+SCALAR_TYPES = [
+    pa.int8(), pa.int16(), pa.int32(), pa.int64(),
+    pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64(),
+    pa.float32(), pa.float64(),
+]
+
+
+@pytest.mark.parametrize("pa_type", SCALAR_TYPES, ids=str)
+@pytest.mark.parametrize("offset", [0, 1])
+def test_scalar_types_read_values_and_nulls(pa_type, offset):
+    values = [1, None, 3, 4]
+    view = pa.array(values, type=pa_type).slice(offset)
+    expected = values[offset:]
+
+    @nb.njit
+    def read(a):
+        out = np.zeros(len(a), np.float64)
+        valid = np.zeros(len(a), np.bool_)
+        for i in range(len(a)):
+            valid[i] = is_valid(a, i)
+            v = a[i]
+            if v is not None:
+                out[i] = v
+        return out, valid
+
+    out, valid = read(view)
+    assert valid.tolist() == [v is not None for v in expected]
+    assert out.tolist() == [0.0 if v is None else float(v) for v in expected]
 
 
 def test_array_attributes():
@@ -104,6 +188,89 @@ def test_unsupported_scalar_types_raise_at_typing(scalar):
     with pytest.raises((TypeError, TypingError),
                        match="Unsupported PyArrow type"):
         ident(scalar)
+
+
+BOOLEANS = [True, False, True, True, False, False, True, False,
+            None, True, False, None, True, True, False, True, False]
+
+
+@pytest.mark.parametrize("offset", range(8))
+def test_boolean_read_every_bit_offset(offset):
+    """Every bit position inside a byte, across the array's bytes."""
+    view = pa.array(BOOLEANS, type=pa.bool_()).slice(offset)
+    expected = BOOLEANS[offset:]
+
+    @nb.njit
+    def read(a):
+        values = np.zeros(len(a), np.bool_)
+        valid = np.zeros(len(a), np.bool_)
+        missing = np.zeros(len(a), np.bool_)
+        for i in range(len(a)):
+            valid[i] = is_valid(a, i)
+            missing[i] = a[i] is None
+            v = a[i]
+            if v is not None:
+                values[i] = v
+        return values, valid, missing
+
+    values, valid, missing = read(view)
+    assert missing.tolist() == [v is None for v in expected]
+    assert valid.tolist() == [v is not None for v in expected]
+    assert values.tolist() == [bool(v) if v is not None else False
+                               for v in expected]
+
+
+def test_boolean_read_without_a_null_bitmap():
+    view = pa.array([True, False, True], type=pa.bool_())
+    assert view.null_count == 0
+
+    @nb.njit
+    def read(a):
+        out = np.zeros(len(a), np.int64)
+        for i in range(len(a)):
+            valid = 1 if is_valid(a, i) else 0
+            present = 2 if a[i] is not None else 0
+            out[i] = valid + present
+        return out
+
+    assert read(view).tolist() == [3, 3, 3]
+
+
+def test_boolean_read_all_null():
+    view = pa.nulls(5, type=pa.bool_())
+    assert valid_flags(view).tolist() == [False] * 5
+    assert total(view) == 0
+
+
+def test_boolean_read_empty():
+    view = pa.array([], type=pa.bool_())
+    assert len(view) == 0
+    assert sum_and_nulls(view) == (0, 0)
+
+
+@pytest.mark.parametrize("null_count", [0, -1], ids=["known_dense", "unknown"])
+def test_validity_bitmap_with_no_nulls(null_count):
+    """A bitmap that marks nothing null must not change the values."""
+    data = pa.py_buffer(np.array([10, 20, 30], dtype=np.int64))
+    bitmap = pa.py_buffer(np.array([0b111], dtype=np.uint8))   # all valid
+    array = pa.Array.from_buffers(pa.int64(), 3, [bitmap, data],
+                                  null_count=null_count)
+
+    assert total(array) == 60
+    assert valid_flags(array).tolist() == [True, True, True]
+
+
+@pytest.mark.parametrize("unsupported,value", [
+    (pa.list_(pa.int64()), [1]),
+    (pa.dictionary(pa.int32(), pa.string()), "a"),
+    (pa.decimal256(40, 2), Decimal(1)),
+], ids=["list", "dictionary", "decimal256"])
+def test_unsupported_types_raise_at_typing(unsupported, value):
+    array = pa.array([value], type=unsupported)
+
+    with pytest.raises((TypeError, TypingError),
+                       match="Unsupported PyArrow type"):
+        at(array, 0)
 
 
 def test_returning_a_borrowed_array_is_refused():

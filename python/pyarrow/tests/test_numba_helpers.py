@@ -26,7 +26,7 @@ import pyarrow as pa
 
 pytest.importorskip("numba")
 
-from pyarrow.numba import _register  # noqa: E402
+from pyarrow.numba import _register, is_valid  # noqa: E402
 from pyarrow.numba._utils import (  # noqa: E402
     _arrow_type_to_nb_type,
     _is_var_width,
@@ -75,6 +75,13 @@ def test_unsupported_type_mapping_raises():
         _arrow_type_to_nb_type(pa.decimal256(40, 2))
     with pytest.raises(TypeError, match="Unsupported PyArrow type"):
         _arrow_type_to_nb_type(pa.list_(pa.int64()))
+
+
+def test_compiled_only_helpers_raise_in_python():
+    array = pa.array([1])
+    with pytest.raises(NotImplementedError,
+                       match="only callable from nopython code"):
+        is_valid(array, 0)
 
 
 @pytest.mark.skipif(not pathlib.Path("/proc/self/maps").exists(),
