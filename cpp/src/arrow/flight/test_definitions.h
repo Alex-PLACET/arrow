@@ -300,6 +300,7 @@ class ARROW_FLIGHT_EXPORT AsyncClientTest : public FlightTest {
   void TestGetFlightInfo();
   void TestGetFlightInfoFuture();
   void TestListenerLifetime();
+  void TestAuthTokenError();
 
  private:
   std::unique_ptr<FlightClient> client_;
@@ -312,6 +313,7 @@ class ARROW_FLIGHT_EXPORT AsyncClientTest : public FlightTest {
                 ARROW_STRINGIFY(FIXTURE) " must inherit from AsyncClientTest"); \
   TEST_F(FIXTURE, TestGetFlightInfo) { TestGetFlightInfo(); }                   \
   TEST_F(FIXTURE, TestGetFlightInfoFuture) { TestGetFlightInfoFuture(); }       \
+  TEST_F(FIXTURE, TestAuthTokenError) { TestAuthTokenError(); }                 \
   TEST_F(FIXTURE, DISABLED_TestListenerLifetime) { TestListenerLifetime(); }
 
 }  // namespace flight

@@ -700,8 +700,9 @@ class UnaryUnaryAsyncCall : public ::grpc::ClientUnaryReactor, public internal::
   }
 };
 
-#  define LISTENER_NOT_OK(LISTENER, EXPR)                 \
+#  define LISTENER_NOT_OK(CALL, LISTENER, EXPR)           \
     if (auto arrow_status = (EXPR); !arrow_status.ok()) { \
+      (CALL)->finished.Finish();                          \
       (LISTENER)->OnFinish(std::move(arrow_status));      \
       return;                                             \
     }
@@ -1067,8 +1068,8 @@ class GrpcClientImpl : public internal::ClientTransport {
     using AsyncCall =
         UnaryUnaryAsyncCall<FlightInfo, pb::FlightDescriptor, pb::FlightInfo>;
     auto call = std::make_unique<AsyncCall>(options, listener, garbage_bin_);
-    LISTENER_NOT_OK(listener, internal::ToProto(descriptor, &call->pb_request));
-    LISTENER_NOT_OK(listener, call->rpc.SetToken(auth_handler_.get()));
+    LISTENER_NOT_OK(call, listener, internal::ToProto(descriptor, &call->pb_request));
+    LISTENER_NOT_OK(call, listener, call->rpc.SetToken(auth_handler_.get()));
 
     stub_->experimental_async()->GetFlightInfo(&call->rpc.context, &call->pb_request,
                                                &call->pb_response, call.get());

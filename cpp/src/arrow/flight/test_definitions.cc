@@ -1926,5 +1926,22 @@ void AsyncClientTest::TestListenerLifetime() {
   ASSERT_FINISHES_OK(future);
 }
 
+namespace {
+class FailingTokenAuthHandler : public ClientAuthHandler {
+ public:
+  Status Authenticate(ClientAuthSender*, ClientAuthReader*) override {
+    return Status::OK();
+  }
+  Status GetToken(std::string*) override { return Status::IOError("no token"); }
+};
+}  // namespace
+
+void AsyncClientTest::TestAuthTokenError() {
+  // The handler is installed whatever the handshake's outcome.
+  ARROW_UNUSED(client_->Authenticate({}, std::make_unique<FailingTokenAuthHandler>()));
+  auto descr = FlightDescriptor::Command("my_command");
+  ASSERT_FINISHES_AND_RAISES(IOError, client_->GetFlightInfoAsync(descr));
+}
+
 }  // namespace flight
 }  // namespace arrow
