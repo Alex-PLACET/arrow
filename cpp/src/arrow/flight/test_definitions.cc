@@ -2220,5 +2220,25 @@ void AsyncClientTest::TestDoGetConcurrent() {
   }
 }
 
+namespace {
+class FailingTokenAuthHandler : public ClientAuthHandler {
+ public:
+  Status Authenticate(ClientAuthSender*, ClientAuthReader*) override {
+    return Status::OK();
+  }
+  Status GetToken(std::string*) override { return Status::IOError("no token"); }
+};
+}  // namespace
+
+void AsyncClientTest::TestAuthTokenError() {
+  // The handler is installed whatever the handshake's outcome.
+  ARROW_UNUSED(client_->Authenticate({}, std::make_unique<FailingTokenAuthHandler>()));
+  auto descr = FlightDescriptor::Command("my_command");
+  ASSERT_FINISHES_AND_RAISES(IOError, client_->GetFlightInfoAsync(descr));
+  auto get = std::make_shared<DoGetListener>();
+  client_->DoGetAsync(Ticket{""}, get);
+  ASSERT_FINISHES_AND_RAISES(IOError, get->finished);
+}
+
 }  // namespace flight
 }  // namespace arrow

@@ -985,6 +985,7 @@ class DoGetAsyncCall : public ::grpc::ClientReadReactor<pb::FlightData>,
   bool end_of_stream_ = false;
   DeadlineAlarm alarm_;
 
+ public:
   // Destruct last
   FinishedFlag finished;
 };
@@ -1002,8 +1003,9 @@ Future<> DoGetDecoderListener::OnNext(FlightStreamChunk chunk) {
   return Future<>::MakeFinished();
 }
 
-#  define LISTENER_NOT_OK(LISTENER, EXPR)                 \
+#  define LISTENER_NOT_OK(CALL, LISTENER, EXPR)           \
     if (auto arrow_status = (EXPR); !arrow_status.ok()) { \
+      (CALL)->finished.Finish();                          \
       (LISTENER)->OnFinish(std::move(arrow_status));      \
       return;                                             \
     }
@@ -1369,8 +1371,8 @@ class GrpcClientImpl : public internal::ClientTransport {
     using AsyncCall =
         UnaryUnaryAsyncCall<FlightInfo, pb::FlightDescriptor, pb::FlightInfo>;
     auto call = std::make_unique<AsyncCall>(options, listener, garbage_bin_);
-    LISTENER_NOT_OK(listener, internal::ToProto(descriptor, &call->pb_request));
-    LISTENER_NOT_OK(listener, call->rpc.SetToken(auth_handler_.get()));
+    LISTENER_NOT_OK(call, listener, internal::ToProto(descriptor, &call->pb_request));
+    LISTENER_NOT_OK(call, listener, call->rpc.SetToken(auth_handler_.get()));
 
     stub_->experimental_async()->GetFlightInfo(&call->rpc.context, &call->pb_request,
                                                &call->pb_response, call.get());
@@ -1382,8 +1384,8 @@ class GrpcClientImpl : public internal::ClientTransport {
   void DoGetAsync(const FlightCallOptions& options, const Ticket& ticket,
                   std::shared_ptr<AsyncFlightStreamListener> listener) override {
     auto call = std::make_unique<DoGetAsyncCall>(options, listener, garbage_bin_);
-    LISTENER_NOT_OK(listener, internal::ToProto(ticket, &call->pb_ticket));
-    LISTENER_NOT_OK(listener, call->rpc.SetToken(auth_handler_.get()));
+    LISTENER_NOT_OK(call, listener, internal::ToProto(ticket, &call->pb_ticket));
+    LISTENER_NOT_OK(call, listener, call->rpc.SetToken(auth_handler_.get()));
 
     stub_->experimental_async()->DoGet(&call->rpc.context, &call->pb_ticket, call.get());
     auto* raw = call.get();
